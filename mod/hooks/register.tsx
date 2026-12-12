@@ -1,8 +1,12 @@
 import type { EngineInterface, HttpResponse, Register, Timer } from 'claude-code'
 
-import { argsOf, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, linkOf, newMapOf, noRepo, notConnected, pinNote, runDuet, saidOf, statusText, unreachable, unreachableForPerson, waitingOf } from './duet'
-import type { Held, Link, Maps, MapSummary, Waiting } from './duet'
+import { argsOf, artifactFor, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, linkOf, newMapOf, noRepo, notConnected, pinNote, runDuet, saidOf, statusText, unreachable, unreachableForPerson, waitingOf } from './duet'
+import type { ArtifactTarget, Held, Link, Maps, MapSummary, Waiting } from './duet'
 import { TOOLS } from './tools'
+import { artifactStore } from './artifactStore'
+import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
+import type { DbMapStore } from './shared/dbMapStore'
+import { gitToolEnv } from './shared/gitToolEnv'
 
 /** How long the server holds a poll open: under the 30 s one `$.http.fetch` may take. */
 const WAIT_MS = 20_000
@@ -80,15 +84,24 @@ function show($: EngineInterface, link: Link) {
   draw($)
 }
 
-async function refreshStatus($: EngineInterface) {
-  if (!st.workspace) return
+/** The workspace's maps where its tools keep them: the artifact the folder is bound to, else the Duet server. */
+async function mapsNow($: EngineInterface): Promise<{ maps: MapSummary[]; isArtifact: boolean } | undefined> {
+  const target = await artifactTarget($)
+  if (target) return { maps: await storeOf($, target.slug).list(), isArtifact: true }
+  if (!st.workspace) return undefined
   const res = await call($, 'GET', `/api/canvas?ws=${encodeURIComponent(st.workspace)}`)
-  if (!res.ok) return
-  const maps = JSON.parse(res.text) as MapSummary[]
+  return res.ok ? { maps: JSON.parse(res.text) as MapSummary[], isArtifact: false } : undefined
+}
+
+async function refreshStatus($: EngineInterface) {
+  const now = await mapsNow($)
+  if (!now) return
+  const { maps } = now
   st.maps = maps
   // A map deleted since it was pinned takes the pin with it.
   if (st.pin !== undefined && !maps.some(m => m.name === st.pin)) await setPin($, undefined)
-  show($, linkOf(maps, st.touched, st.pin))
+  // The status line still follows the server's link: an artifact's maps show only while a server is there too.
+  if (!now.isArtifact || st.isRegistered) show($, linkOf(maps, st.touched, st.pin))
   await tellPin($)
 }
 
@@ -316,11 +329,34 @@ async function letGo($: EngineInterface, id: string, answer: string | undefined,
   await report($, id, { state: 'done', answer })
 }
 
+/** The artifact this terminal's folder keeps its maps in, as `artifacts.json` in Duet's home says; read at each call. */
+async function artifactTarget($: EngineInterface): Promise<ArtifactTarget | undefined> {
+  const path = `${st.duetHome}/artifacts.json`
+  if (!(await $.fs.exists(path))) return undefined
+  try { return artifactFor(st.cwd, JSON.parse(await $.fs.read(path))) } catch { return undefined }
+}
+
+const stores = new Map<string, DbMapStore>()
+function storeOf($: EngineInterface, slug: string): DbMapStore {
+  let s = stores.get(slug)
+  if (!s) stores.set(slug, s = artifactStore($, slug))
+  return s
+}
+
 async function relay($: EngineInterface, tool: string, args: Record<string, unknown>): Promise<{ result: string } | { deny: string }> {
   const spec = TOOLS.find(t => `mcp__duet__${t.spec.name}` === tool)
   if (!spec) return { deny: `No Duet tool ${tool}.` }
   if (!st.isOn) return { deny: notConnected }
   const isCreate = spec.relays === 'canvas_create'
+  // A workspace kept in an artifact needs no Duet server: the tool runs here, on the artifact's database.
+  const target = await artifactTarget($)
+  if (target) {
+    const out = await runCanvasTool(storeOf($, target.slug), gitToolEnv((cwd, argv) => $.process.run(['git', ...argv], { cwd, timeoutMs: 15_000 })
+      .then(r => ({ ok: r.exitCode === 0, out: r.stdout })), p => $.fs.exists(p)), target.workspace, spec.relays as CanvasToolName, args,
+    { terminal: { id: st.session, label: st.label, cwd: st.cwd } })
+    if (out.isError) return { deny: out.text }
+    return afterTool($, spec.relays, isCreate, args, out.text)
+  }
   // A tool call need not wait out a retry: Duet may have come back since.
   st.retryAt = 0
   if (!(await connect($))) {
@@ -338,9 +374,13 @@ async function relay($: EngineInterface, tool: string, args: Record<string, unkn
   }
   const out = JSON.parse(res.text) as { text?: string; isError?: boolean; error?: string }
   if (!res.ok || out.isError) return { deny: out.text ?? out.error ?? `Duet answered ${res.status}.` }
-  const text = out.text ?? ''
+  return afterTool($, spec.relays, isCreate, args, out.text ?? '')
+}
+
+/** What a done map tool leaves behind, wherever it ran: the map this terminal touched, and a new map pinned. */
+async function afterTool($: EngineInterface, relays: string, isCreate: boolean, args: Record<string, unknown>, text: string): Promise<{ result: string }> {
   const map = typeof args.name === 'string' ? args.name : undefined
-  if (map === undefined || !['canvas_read', 'canvas_create', 'canvas_update'].includes(spec.relays)) return { result: text }
+  if (map === undefined || !['canvas_read', 'canvas_create', 'canvas_update'].includes(relays)) return { result: text }
   st.touched = { name: map, at: Date.now() }
   await refreshStatus($).catch(() => undefined)
   if (!isCreate || st.pin !== undefined) return { result: text }

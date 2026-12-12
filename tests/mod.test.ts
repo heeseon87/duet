@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { argsOf, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
+import { argsOf, artifactFor, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
 import { MOD_SHARED, modShared } from '../scripts/mod-shared.ts'
 import { modTools, modToolSpecs } from '../scripts/mod-tools.ts'
 
@@ -216,6 +216,16 @@ describe('the terminal mod', () => {
 
   it('has the tools of Duet\'s own conversations, up to date', () => {
     expect(readFileSync(new URL('../mod/hooks/tools.ts', import.meta.url), 'utf8')).toBe(modTools())
+  })
+
+  it('finds the artifact a folder keeps its maps in, the deepest workspace that holds it', () => {
+    const slug = (n: number) => `0000000${n}-0000-4000-8000-000000000000`
+    const table = { '/w': slug(1), '/w/app/': slug(2), '/other': slug(3), '/w/bad': 'not-a-slug' }
+    expect(artifactFor('/w/app/src', table)).toEqual({ workspace: '/w/app', slug: slug(2) })
+    expect(artifactFor('/w', table)).toEqual({ workspace: '/w', slug: slug(1) })
+    expect(artifactFor('/w/bad/x', table)).toEqual({ workspace: '/w', slug: slug(1) })
+    expect(artifactFor('/wide', table)).toBeUndefined()
+    expect(artifactFor('/w', null)).toBeUndefined()
   })
 
   it('carries up-to-date copies of the shared modules it needs', () => {

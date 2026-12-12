@@ -4,6 +4,10 @@ import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { DiffSource, GitInfo, MapCode } from '../../shared/protocol.ts'
 import { git, HttpError, run } from '../util.ts'
+import { isSafeRef, refsOf } from '../../shared/codeSource.ts'
+
+// The parsing of refs and code sources is shared with the terminal mod, which runs the canvas tools itself.
+export { codeSourceOf, isSafeRef } from '../../shared/codeSource.ts'
 
 /** The working tree root that contains `path`, or an error if it is not in a git repo. */
 export async function toplevel(path: string): Promise<string> {
@@ -148,11 +152,6 @@ export async function readAt(root: string, ref: string, path: string): Promise<s
   return res.code === 0 ? res.stdout : undefined
 }
 
-/** Refs come from the browser: allow names and ids, never options or revision tricks with spaces. */
-export function isSafeRef(ref: string): boolean {
-  return /^[\w./@{}~^-]+$/.test(ref) && !ref.startsWith('-') && !ref.includes('..')
-}
-
 export type GrepHit = { path: string; line: number; text: string }
 
 export async function grep(root: string, query: string, limit = 400): Promise<GrepHit[]> {
@@ -191,8 +190,7 @@ export function codeHere(cwd: string, home?: string): MapCode | undefined {
 
 /** The refs of a source that `root` cannot resolve to a commit: a review of commits from another repository shows nothing. */
 export function missingRefs(root: string, source: DiffSource): string[] {
-  const refs = source.kind === 'branch' ? [source.base, source.compare] : source.kind === 'commits' ? [source.from, source.to] : []
-  return refs.filter((ref): ref is string => !!ref && ref !== 'WORKTREE').filter(ref => {
+  return refsOf(source).filter(ref => {
     try {
       execFileSync('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd: root, stdio: 'ignore', windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })
       return false
@@ -202,22 +200,3 @@ export function missingRefs(root: string, source: DiffSource): string[] {
   })
 }
 
-/** What a map made to review code is bound to, as the tool takes it: `pr`, `pr:123`, `branch:main...feat`, `commits:a..b`. */
-export function codeSourceOf(text: string): DiffSource | undefined {
-  const [kind, rest = ''] = text.trim().split(/:(.*)/s)
-  const refs = (...r: string[]) => r.every(isSafeRef)
-  if (kind === 'pr') {
-    if (rest === '') return { kind: 'pr' }
-    return /^\d+$/.test(rest) ? { kind: 'pr', number: Number(rest) } : undefined
-  }
-  if (kind === 'branch') {
-    const [base, compare = 'WORKTREE'] = rest.split('...')
-    return base && (compare === 'WORKTREE' || refs(compare)) && refs(base) ? { kind: 'branch', base, compare } : undefined
-  }
-  if (kind === 'commits') {
-    const [a, b] = rest.split('..')
-    if (b === undefined) return a && refs(a) ? { kind: 'commits', to: a } : undefined
-    return a && b && refs(a, b) ? { kind: 'commits', from: a, to: b } : undefined
-  }
-  return undefined
-}

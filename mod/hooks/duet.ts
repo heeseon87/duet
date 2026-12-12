@@ -223,3 +223,22 @@ export function waitingOf(tool: string, input: unknown, cwd?: string): Waiting {
   const near = what !== undefined && cwd && what.startsWith(`${cwd}/`) ? what.slice(cwd.length + 1) : what
   return { kind: 'permission', text: lineOf(near === undefined ? tool : `${tool} · ${near}`) }
 }
+
+/** A workspace whose maps live in a Duet artifact's database, as `~/.duet/artifacts.json` names it. */
+export type ArtifactTarget = { workspace: string; slug: string }
+
+/**
+ * The artifact for the folder a terminal runs in: the workspace (a key of `artifacts.json`, `{ "<folder>": "<slug>" }`)
+ * that is the folder or holds it, the deepest when several do. Anything else in the file is ignored.
+ */
+export function artifactFor(cwd: string, table: unknown): ArtifactTarget | undefined {
+  if (typeof table !== 'object' || table === null) return undefined
+  let best: ArtifactTarget | undefined
+  for (const [key, slug] of Object.entries(table)) {
+    const workspace = key.replace(/\/+$/, '')
+    if (typeof slug !== 'string' || !/^[0-9a-f-]{36}$/.test(slug) || !workspace) continue
+    if (cwd !== workspace && !cwd.startsWith(`${workspace}/`)) continue
+    if (!best || workspace.length > best.workspace.length) best = { workspace, slug }
+  }
+  return best
+}

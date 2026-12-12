@@ -17,6 +17,7 @@ import { findRepos } from './fs/repos.ts'
 import { prList, prView } from './git/pr.ts'
 import { composePrompt } from './prompt.ts'
 import { CANVAS_TOOLS, runCanvasTool, type CanvasToolName } from './agent/canvasTools.ts'
+import { localMapStore, NODE_TOOL_ENV } from './agent/nodeToolEnv.ts'
 import { Terminals, workspaceFor } from './terminals.ts'
 import { CanvasStore } from './canvas/store.ts'
 import { readComments, reviewPrompt, sourceKey, writeComments } from './review/comments.ts'
@@ -694,7 +695,7 @@ route('POST', '/api/terminals/:id/tools/:tool', async ({ req, params }) => {
   if (!TERMINAL_TOOLS.has(name)) throw new HttpError(404, `no tool ${params.tool}`)
   const args = z.object(CANVAS_TOOLS[name].shape).safeParse(await body(req))
   if (!args.success) return { isError: true, text: z.prettifyError(args.error) }
-  return runCanvasTool(canvas, t.workspace, name, args.data, { terminal: t })
+  return runCanvasTool(localMapStore(canvas, t.workspace), NODE_TOOL_ENV, t.workspace, name, args.data, { terminal: t })
 })
 
 // ------------------------------------------------------------------ start
