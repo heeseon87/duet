@@ -10,7 +10,8 @@ import { DbError } from '../../shared/artifactDb.ts'
 import { deliveryOf, type CanvasPatch, type CanvasRevision, type Delivery, type PromptState } from '../../shared/canvas.ts'
 import { DbMapStore, revPath } from '../../shared/dbMapStore.ts'
 import { MapStoreError } from '../../shared/mapStore.ts'
-import { liveTerminals, Mailbox, mailPath, OP_TTL_MS, PRESENCE_MS, type Mail, type MapOp, type OpResult, type TerminalDoc } from '../../shared/mailbox.ts'
+import { liveTerminals, Mailbox, mailPath, newMailId, OP_TTL_MS, PRESENCE_MS, sidesPath, type GitRead, type Mail, type MapOp, type OpResult, type TerminalDoc } from '../../shared/mailbox.ts'
+import { ANSWER_MAX, bindingOf, earlierOf, followUpOf, lastAt, lastTurn, mainPrompt, sideFailure, sidePrompt, type DecisionContext, type SideAnchor, type SideChat, type SideChatView, type SideTurn } from '../../shared/side.ts'
 import { composePrompt } from '../../shared/prompt.ts'
 import type { CanvasThread, ContextItem, DiffSource, GitInfo, ReviewComment, ServerEvent, TerminalInfo, Workspace } from '../../shared/protocol.ts'
 import { hashOf, readBody, snapshotDiff, snapshotText, type CodeBody, type CodeHead } from '../../shared/codeSnapshot.ts'
@@ -159,14 +160,35 @@ async function reviewCall(c: Ctx, route: string, url: URL, b: Record<string, unk
   const source = b.source as DiffSource | undefined
   switch (route) {
     case 'GET /git/info': {
+      // The terminal's branches and worktrees, which the source picker offers; with none live, what the snapshot says.
+      const read = await readOf(c, ws, { read: 'info' }).catch(() => undefined)
+      if (read) return { value: read.value }
       const [, h] = (await snapshotsOf(c, ws))[0] ?? []
       const info: GitInfo = { root: ws, ...(h?.branch ? { branch: h.branch } : {}), branches: [], worktrees: [], dirtyCount: 0 }
       return { value: info }
     }
+    case 'GET /git/files': return { value: await filesOf(c, ws) }
+    case 'GET /git/grep': return { value: await grepOf(c, ws, url.searchParams.get('q') ?? '') }
+    case 'GET /git/log': return { value: (await readOf(c, ws, { read: 'log', ref: url.searchParams.get('ref') ?? 'HEAD', limit: Number(url.searchParams.get('limit') ?? 60) })).value }
+    case 'GET /git/prs': return { value: (await readOf(c, ws, { read: 'prs' })).value }
+    case 'GET /git/pr': {
+      const n = url.searchParams.get('number')
+      return { value: (await readOf(c, ws, { read: 'pr', ...(n ? { number: Number(n) } : {}) })).value }
+    }
+    case 'POST /review/upload': {
+      // A refresh of the review asks the terminal that uploads this code for a new snapshot; the watch brings it.
+      // The review refreshes more than once as it opens: one ask in a while is enough.
+      const to = uploaderOf(c, ws)
+      if (to && Date.now() - (uploadAsked.get(ws) ?? 0) > UPLOAD_EVERY_MS) {
+        uploadAsked.set(ws, Date.now())
+        void readFrom(c, to, ws, { read: 'upload' }).catch(() => undefined)
+      }
+      return { value: { ok: true } }
+    }
     case 'GET /review/repos': return { value: [] }
     case 'POST /review/diff': {
       const [found] = await snapshotsOf(c, ws, source)
-      if (!found) throw httpError(404, '이 코드의 스냅샷이 아직 없어. 아티팩트 화면의 리뷰는 코드에 묶인 지도의 코드를, 그 터미널이 턴을 마칠 때 올린 스냅샷으로 보여 줘.')
+      if (!found) throw httpError(404, '이 코드의 스냅샷이 아직 없어. 아티팩트 화면의 리뷰는 지도에 묶인 코드를 터미널이 올린 스냅샷으로 보여 줘. 기준을 바꾸는 중이면 저장해 줘: 터미널이 그 코드를 올리면 여기에 보여.')
       return { value: snapshotDiff(found[1], await bodyOf(c, found[0], found[1]), typeof b.path === 'string' ? b.path : undefined) }
     }
     case 'GET /git/file': {
@@ -175,8 +197,10 @@ async function reviewCall(c: Ctx, route: string, url: URL, b: Record<string, unk
         const text = snapshotText(h, await bodyOf(c, map, h), ref, path)
         if (text !== undefined) return { value: { exists: true, text } }
       }
-      // Not uploaded is not the same as not there: the snapshot holds only the diff's files and the maps' own.
-      return { value: { exists: false, text: '', note: '이 파일은 터미널이 올린 스냅샷에 없어. 바뀐 파일과 지도 상자의 파일만 올라와.' } }
+      // Not uploaded is not the same as not there: a live terminal reads it; with none, say what the snapshot holds.
+      const read = await readOf(c, ws, { read: 'file', ref, path }).catch(() => undefined)
+      if (read) return { value: read.value }
+      return { value: { exists: false, text: '', note: '이 파일은 터미널이 올린 스냅샷에 없어. 바뀐 파일과 지도 상자의 파일만 올라와. 터미널이 붙어 있으면 터미널이 읽어 줘.' } }
     }
     case 'POST /review/comments/get': return { value: source ? await readComments(c, ws, source) : [] }
     case 'POST /review/comments/put': {
@@ -246,7 +270,12 @@ const OP_TAKEN_WAIT_MS = 90_000
 
 /** Sends a map change to a terminal's mod and waits for what it did: a refusal comes back as the server's would. */
 async function changeMap(c: Ctx, op: MapOp, to: string): Promise<OpResult> {
-  const id = await c.box.post({ kind: 'op', to, text: op.op, op })
+  return (await askTerminal(c, op, to, '터미널이 제때 지도를 고치지 못했어. 터미널이 살아 있는지 확인해 줘.')).result
+}
+
+/** Sends one op mail and waits for it to end; `late` is what a wait that ran out says. */
+async function askTerminal(c: Ctx, op: MapOp, to: string, late: string): Promise<{ id: string; result: OpResult }> {
+  const id = await c.box.post({ kind: 'op', to, text: op.op === 'git' ? `git ${op.read.read}` : op.op, op })
   const path = `${mailPath(c.me)}/${id}`
   const sent = Date.now()
   let until = sent + OP_WAIT_MS
@@ -255,10 +284,178 @@ async function changeMap(c: Ctx, op: MapOp, to: string): Promise<OpResult> {
     const m = (await c.port.get<Mail>(path))?.data
     if (m?.state === 'taken') until = sent + OP_TAKEN_WAIT_MS
     if (!m || (m.state !== 'done' && m.state !== 'lost')) continue
-    if (m.state === 'lost' || m.reason) throw httpError(m.status ?? 503, m.reason ?? '터미널이 이 변경을 하지 못했어')
-    return m.result ?? {}
+    if (m.state === 'lost' || m.reason) throw httpError(m.status ?? 503, m.reason ?? '터미널이 이 요청을 하지 못했어')
+    return { id, result: m.result ?? {} }
   }
-  throw httpError(504, '터미널이 제때 지도를 고치지 못했어. 터미널이 살아 있는지 확인해 줘.')
+  throw httpError(504, late)
+}
+
+// ---------------------------------------------------------------- side chats
+
+/**
+ * Side chats, kept in the viewer's own data (no one else writes there, so the page's unversioned writes are safe).
+ * A question goes to a terminal as `ask` mail with the turn's id; a fork of its conversation answers on the mail, and
+ * the page moves the answer onto the turn when the mail ends.
+ */
+const chatOf = (me: string, id: string) => `${sidesPath(me)}/${id}`
+/** Asks this page sent that have not ended yet: the mail watch may not have seen them yet. */
+const asking = new Set<string>()
+
+async function chatsOf(c: Ctx): Promise<SideChat[]> {
+  return (await c.port.query<SideChat>(sidesPath(c.me))).map(d => d.data)
+}
+
+function viewOf(chat: SideChat): SideChatView {
+  const t = lastTurn(chat)
+  return { ...chat, isAsking: !t.reply && (mail.has(t.id) || asking.has(t.id)) }
+}
+
+/** The chats, with any last turn whose ask has ended given its answer or why there is none. */
+async function settledChats(c: Ctx): Promise<SideChat[]> {
+  const chats = await chatsOf(c)
+  return Promise.all(chats.map(async chat => {
+    const t = lastTurn(chat)
+    if (t.reply || mail.has(t.id)) return chat
+    return (await settle(c, chat, t)) ?? chat
+  }))
+}
+
+/** A turn's ask, if it ended: its reply kept on the chat. Undefined while it is still out. */
+async function settle(c: Ctx, chat: SideChat, t: SideTurn): Promise<SideChat | undefined> {
+  const m = (await c.port.get<Mail>(`${mailPath(c.me)}/${t.id}`))?.data
+  if (m && m.state !== 'done' && m.state !== 'lost') return undefined
+  asking.delete(t.id)
+  const reply = m?.state === 'done' && m.answer
+    ? { kind: 'answer' as const, text: m.answer.length > ANSWER_MAX ? `${m.answer.slice(0, ANSWER_MAX)}…` : m.answer, at: m.doneAt ?? Date.now() }
+    : { kind: 'failure' as const, text: sideFailure(m?.reason ?? (m ? undefined : '곁질문 메일이 없어졌어'), m?.status), at: m?.doneAt ?? Date.now() }
+  const next: SideChat = { ...chat, turns: [chat.turns[0], ...chat.turns.slice(1)].map(x => (x.id === t.id ? { ...x, reply } : x)) as SideChat['turns'] }
+  await c.port.write([{ op: 'set', path: chatOf(c.me, chat.id), data: next }])
+  return next
+}
+
+/** An ask that left the viewer's open mail: its chat is read again, and the drawer hears of it. */
+async function askEnded(c: Ctx, id: string) {
+  const chat = (await chatsOf(c)).find(x => lastTurn(x).id === id)
+  if (!chat || lastTurn(chat).reply) return
+  if (await settle(c, chat, lastTurn(chat))) emit({ topic: 'side', workspace: wsNow(), chat: chat.id })
+}
+
+/** The decision a chat is about, as the map has it now; undefined once it left the map. */
+async function decisionOf(c: Ctx, about: SideAnchor): Promise<DecisionContext | undefined> {
+  const head = await c.store.get(about.map).catch(() => undefined)
+  const d = head?.map.decisions?.find(x => x.id === about.target || x.options.some(o => o.id === about.target))
+  return head && d ? { title: head.map.title, name: about.map, revision: head.revision, decision: d, target: about.target } : undefined
+}
+
+/**
+ * A side question, as the server asks one: a follow-up goes to the session that answered last (or `moveTo` when it is
+ * gone), a new chat to the picked terminal. Every refusal comes before anything is written.
+ */
+async function askSide(c: Ctx, b: Record<string, unknown>): Promise<SideChatView> {
+  const question = typeof b.text === 'string' ? b.text.trim() : ''
+  if (!question) throw httpError(400, '빈 질문이야')
+  const live = terminalsNow(c.me)
+  let chat: SideChat | undefined
+  let about: SideAnchor | undefined
+  let decision: DecisionContext | undefined
+  let to: TerminalInfo | undefined
+  if (typeof b.chat === 'string') {
+    chat = (await settledChats(c)).find(x => x.id === b.chat)
+    if (!chat) throw httpError(404, '그 사이드 채팅은 없어')
+    const state = followUpOf(viewOf(chat), live)
+    if (state === 'asking') throw httpError(409, '앞 질문의 답을 아직 기다려')
+    to = state === 'gone' ? live.find(t => t.id === b.moveTo) : live.find(t => t.id === bindingOf(chat!))
+    if (!to) throw httpError(410, `${lastTurn(chat).terminalLabel} 세션이 닫혔거나 /clear로 바뀌었어`)
+    about = chat.about
+    decision = about && await decisionOf(c, about)
+  } else {
+    if (b.about) {
+      about = b.about as SideAnchor
+      decision = await decisionOf(c, about)
+      if (!decision) throw httpError(400, '곁질문은 지도에 있는 결정이나 그 선택지에만 할 수 있어')
+    }
+    const id = targetOf(c.me, b.terminalId)
+    to = live.find(t => t.id === id)!
+  }
+  const turn: SideTurn = { id: newMailId(), question, terminal: to.id, terminalLabel: to.label, at: Date.now() }
+  const prompt = sidePrompt({ decision, earlier: chat ? earlierOf(chat.turns, to.id) : [], question })
+  const next: SideChat = chat
+    ? { ...chat, turns: [chat.turns[0], ...chat.turns.slice(1), turn] }
+    : { id: `s-${turn.id.slice(2)}`, ...(about ? { about } : {}), turns: [turn], created: turn.at }
+  await c.port.write([{ op: 'set', path: chatOf(c.me, next.id), data: next }])
+  asking.add(turn.id)
+  await c.box.post({ id: turn.id, kind: 'ask', to: to.id, text: prompt })
+  return viewOf(next)
+}
+
+// ---------------------------------------------------------------- reads a terminal makes
+
+const UPLOAD_EVERY_MS = 15_000
+const uploadAsked = new Map<string, number>()
+
+/** The live terminal that uploads a tree's code (its newest snapshot's), if any. */
+function uploaderOf(c: Ctx, root: string): string | undefined {
+  const live = new Set(changers(c.me).map(t => t.id))
+  const h = Object.values(useSnapshots.getState().heads).filter(x => x.root === root || x.workspace === root).sort((a, b) => b.at - a.at)[0]
+  return h && live.has(h.by.terminal) ? h.by.terminal : undefined
+}
+
+/** Sends one read to one terminal and waits for its answer; the mail is deleted once read, as it may be large. */
+async function readFrom(c: Ctx, to: string, root: string, read: GitRead): Promise<OpResult> {
+  const { id, result } = await askTerminal(c, { op: 'git', root, read }, to, '터미널이 제때 답하지 못했어. 터미널이 살아 있는지 확인해 줘.')
+  void c.port.write([{ op: 'delete', path: `${mailPath(c.me)}/${id}` }]).catch(() => undefined)
+  return result
+}
+
+/**
+ * A read of a tree, made by a live terminal of the viewer's: the one that uploads its code first, then the others,
+ * each refusing (404) a tree it does not read. Refused (409) with no live terminal.
+ */
+async function readOf(c: Ctx, root: string, read: GitRead): Promise<OpResult> {
+  const first = uploaderOf(c, root)
+  const order = [...new Set([...(first ? [first] : []), ...changers(c.me).map(t => t.id)])]
+  if (!order.length) throw httpError(409, '아티팩트 화면에서 저장소를 읽으려면 연결된 터미널이 있어야 해. Claude Code 터미널에서 /duet을 켜 줘.')
+  let refused: unknown
+  for (const to of order) {
+    try {
+      return await readFrom(c, to, root, read)
+    } catch (e) {
+      if ((e as { status?: number }).status !== 404) throw e
+      refused = e
+    }
+  }
+  throw refused
+}
+
+/** The files list, per tree for a minute: the palette and the composer ask for it again and again. */
+const fileLists = new Map<string, { at: number; files: Promise<string[]> }>()
+function filesOf(c: Ctx, root: string): Promise<string[]> {
+  const known = fileLists.get(root)
+  if (known && Date.now() - known.at < 60_000) return known.files
+  const files = readOf(c, root, { read: 'files' }).then(r => r.value as string[])
+  fileLists.set(root, { at: Date.now(), files })
+  files.catch(() => fileLists.delete(root))
+  return files
+}
+
+/**
+ * Code search: each takes a terminal seconds, so a search typed over is not sent (it answers with nothing), and one
+ * asked again within half a minute is answered from the last.
+ */
+const GREP_SETTLE_MS = 600
+const greps = new Map<string, { at: number; hits: Promise<unknown> }>()
+let grepTurn = 0
+async function grepOf(c: Ctx, root: string, query: string): Promise<unknown> {
+  const key = `${root}\0${query}`
+  const known = greps.get(key)
+  if (known && Date.now() - known.at < 30_000) return known.hits
+  const turn = ++grepTurn
+  await new Promise(r => setTimeout(r, GREP_SETTLE_MS))
+  if (turn !== grepTurn) return []
+  const hits = readOf(c, root, { read: 'grep', q: query }).then(r => r.value)
+  greps.set(key, { at: Date.now(), hits })
+  hits.catch(() => greps.delete(key))
+  return hits
 }
 
 /** The terminal a send goes to, as the server refuses one: none picked, or not live and the viewer's. */
@@ -343,6 +540,8 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
   const b = (body ?? {}) as Record<string, unknown>
   const exact = await reviewCall(c, `${method} ${url.pathname.slice('/api'.length)}`, url, b)
   if (exact) return exact.value
+  // `ask` sits where a chat's id would: the route pattern would read it as one.
+  if (method === 'POST' && url.pathname === '/api/side/ask') return askSide(c, b)
   // A thread's id is no number, so the route pattern does not name this one.
   if (method === 'POST' && parts[1] === 'canvas' && parts[3] === 'threads' && parts.length === 5) {
     const state = b.state === 'resolved' ? 'resolved' : 'open'
@@ -352,7 +551,29 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
   switch (route) {
     case 'GET /workspaces': return [await pageWorkspace(c)]
     case 'POST /workspaces': return pageWorkspace(c)
-    case 'GET /side': return []
+    case 'GET /side': return (await settledChats(c)).map(viewOf).sort((x, y) => lastAt(y) - lastAt(x))
+    case 'GET /side/:': {
+      const chat = (await settledChats(c)).find(x => x.id === parts[2])
+      if (!chat) throw httpError(404, '그 사이드 채팅은 없어')
+      return viewOf(chat)
+    }
+    case 'DELETE /side/:': {
+      await c.port.write([{ op: 'delete', path: `${sidesPath(c.me)}/${parts[2]}` }])
+      return { ok: true }
+    }
+    case 'POST /side/:/main': {
+      const chat = (await chatsOf(c)).find(x => x.id === parts[2])
+      if (!chat) throw httpError(404, '그 사이드 채팅은 없어')
+      // To its session while it lives, else to the terminal picked: a decision chat as a comment on what it is about.
+      const live = terminalsNow(c.me)
+      const to = live.find(t => t.id === bindingOf(chat))?.id ?? targetOf(c.me, b.terminalId)
+      const text = mainPrompt(chat)
+      const onMap = chat.about && (await c.store.get(chat.about.map).then(() => true, () => false))
+      const messageId = onMap
+        ? await c.box.post({ kind: 'prompt', to, text: `사이드 채팅에서 메인 대화로: ${lastTurn(chat).question}`, comment: { map: chat.about!.map, target: chat.about!.target, prompt: text } })
+        : await c.box.post({ kind: 'prompt', to, text })
+      return { terminalId: to, messageId }
+    }
     case 'GET /terminals': return terminalsNow(c.me)
     case 'POST /terminals/:/messages': {
       const text = typeof b.text === 'string' ? b.text.trim() : ''
@@ -361,6 +582,32 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
       return { id }
     }
     case 'GET /canvas': return c.store.list()
+    case 'POST /canvas': {
+      const name = String(b.name ?? '')
+      await changeMap(c, { op: 'create', map: name, diagram: b.diagram === 'sequence' ? 'sequence' : 'class', title: String(b.title ?? name), ...(typeof b.context === 'string' ? { context: b.context } : {}), ...(b.source ? { source: b.source as DiffSource } : {}) }, changerOf(c.me, b.terminalId))
+      return c.store.get(name)
+    }
+    case 'DELETE /canvas/:': {
+      await changeMap(c, { op: 'remove', map: parts[2]! }, changerOf(c.me, b.terminalId))
+      return { ok: true }
+    }
+    case 'POST /canvas/:/code': {
+      const op = { op: 'code' as const, map: parts[2]!, ...(typeof b.root === 'string' ? { root: b.root } : {}), ...('source' in b ? { source: b.source as DiffSource | null } : {}), ...(b.here ? { here: true } : {}), ...(b.guess ? { guess: true } : {}) }
+      // Bound by a terminal that reads that tree: the one that uploads its code, else the first that does.
+      const root = op.root ?? wsNow()
+      const first = uploaderOf(c, root)
+      let refused: unknown
+      for (const to of [...new Set([...(first ? [first] : []), changerOf(c.me, b.terminalId), ...changers(c.me).map(t => t.id)])]) {
+        try {
+          await changeMap(c, op, to)
+          return c.store.get(parts[2]!)
+        } catch (e) {
+          if ((e as { status?: number }).status !== 404) throw e
+          refused = e
+        }
+      }
+      throw refused
+    }
     case 'GET /canvas/:': {
       const name = parts[2]!
       watchThreads(c, name)
@@ -495,16 +742,35 @@ export function startDbEvents(send: Emit, online: (ok: boolean) => void) {
     setInterval(tell, 15_000)
 
     c.db.collection(mailPath(c.me)).where('state', 'in', ['queued', 'taken', 'working']).onSnapshot(s => {
+      const before = mail
       mail = new Map(s.docs.map(d => [d.id, d.data() as Mail]))
+      // A side question answered (or given up): its chat takes the answer.
+      for (const [id, m] of before) if (m.kind === 'ask' && !mail.has(id)) void askEnded(c, id).catch(e => console.warn('duet: side answer', e))
+      // One that ended before this watch ever saw it open.
+      for (const id of asking) if (!mail.has(id) && !before.has(id)) void askEnded(c, id).catch(() => undefined)
       // The canvas follows its sent items' states when terminals change.
       tell()
     }, lost)
 
     keepPresence(c.box)
+    void pruneMail(c).catch(e => console.warn('duet: mail prune', e))
   }, (e: unknown) => {
     online(false)
     console.warn('duet:', e instanceof Error ? e.message : e)
   })
+}
+
+/**
+ * Ended mail is kept only a while: a change's or a read's is read once (a read's is deleted then, unless the tab shut
+ * first), and a prompt's answer is on its thread. Nothing reads it later, and the artifact's documents are limited.
+ */
+const OP_KEEP_MS = 10 * 60_000
+const MAIL_KEEP_MS = 7 * 24 * 3600_000
+async function pruneMail(c: Ctx) {
+  const now = Date.now()
+  const ended = await c.port.query<Mail>(mailPath(c.me), { where: [{ field: 'state', op: 'in', value: ['done', 'lost'] }], limit: 500 })
+  const old = ended.filter(d => now - (d.data.doneAt ?? d.data.sentAt) > (d.data.kind === 'op' ? OP_KEEP_MS : MAIL_KEEP_MS))
+  for (let i = 0; i < old.length; i += 50) await c.port.write(old.slice(i, i + 50).map(d => ({ op: 'delete' as const, path: `${mailPath(c.me)}/${d.id}` })))
 }
 
 /** Presence while the tab is shown: at load, every PRESENCE_MS, and when it is shown again. */

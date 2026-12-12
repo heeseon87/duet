@@ -220,7 +220,8 @@ function BoundBar() {
       </span>
       <span className="ref-pick static" title={root}><FolderGit2 size={13} /><b className="ellipsis">{root?.split('/').pop()}</b></span>
       <span className="bound-source">{source.kind === 'branch' && source.compare === 'WORKTREE' ? `${sourceLabel(source).split(' ← ')[1]} 이후 지금까지(커밋 안 한 것 포함)` : sourceLabel(source)}</span>
-      {IN_ARTIFACT ? <SnapshotLabel map={bound.map} /> : <button className="btn sm" onClick={editCode}>코드 기준 바꾸기</button>}
+      {IN_ARTIFACT && <SnapshotLabel map={bound.map} />}
+      <button className="btn sm" onClick={editCode}>코드 기준 바꾸기</button>
       <span className="grow" />
       <ViewMenu />
       <button className="iconbtn" title="Refresh (r)" onClick={() => void refresh()}><RefreshCw size={14} className={loading ? 'spin' : ''} /></button>
@@ -267,8 +268,9 @@ function SourceBar() {
     else if (kind === 'pr') setSource({ kind: 'pr' })
   }
   if (bound && !editing) return <BoundBar />
-  // An artifact page has no git of its own: it reviews a map's code from its terminal's uploads, and nothing else.
-  if (IN_ARTIFACT) return (
+  // An artifact page has no git of its own: it reviews a map's code from its terminal's uploads, and picks other code
+  // for a map only while changing that map's code (its terminal uploads it once saved).
+  if (IN_ARTIFACT && !editing) return (
     <div className="source-bar bound">
       <span className="muted">이 지도는 코드에 묶여 있지 않아. 아티팩트 화면의 리뷰는 코드에 묶인 지도를 열었을 때 그 코드를 보여 줘.</span>
       <span className="grow" />
@@ -279,7 +281,8 @@ function SourceBar() {
     <div className={`source-bar ${editing ? 'editing' : ''}`}>
       {editing && <span className="bound-chip"><MapIcon size={13} /><span className="ellipsis">지도 <b>{bound?.title}</b>의 기준 바꾸는 중</span></span>}
       <div className="seg kinds">
-        {KINDS.map(k => (
+        {/* A PR's code is not in git alone, so no terminal uploads it for an artifact page. */}
+        {KINDS.filter(k => !IN_ARTIFACT || k.kind !== 'pr').map(k => (
           <button key={k.kind} aria-pressed={source.kind === k.kind} onClick={() => pick(k.kind)} title={k.label}>{k.icon}<span className="kind-label">{k.label}</span></button>
         ))}
       </div>

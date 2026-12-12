@@ -462,7 +462,7 @@ export function CanvasView() {
               )
             })()}
             <ExportMenu map={shownMap} stage={stage} name={s.name ?? 'map'} />
-            {s.name && !IN_ARTIFACT && <button className="iconbtn" title="지도 지우기" onClick={async () => { if (await confirmDialog({ title: '이 지도를 지울까?', body: '지도와 기록, 코멘트가 ~/.duet/trash로 옮겨져.', ok: '지우기', danger: true })) void s.remove(s.name!) }}><Trash2 size={14} /></button>}
+            {s.name && <button className="iconbtn" title="지도 지우기" onClick={async () => { if (await confirmDialog({ title: '이 지도를 지울까?', body: IN_ARTIFACT ? '지도와 기록, 코멘트, 올린 코드가 아티팩트 db에서 지워져. 되돌릴 수 없어.' : '지도와 기록, 코멘트가 ~/.duet/trash로 옮겨져.', ok: '지우기', danger: true })) void s.remove(s.name!) }}><Trash2 size={14} /></button>}
           </div>
         </div>
       </div>

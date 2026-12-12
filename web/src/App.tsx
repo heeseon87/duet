@@ -178,8 +178,6 @@ function DecideSlot() {
 /** The side chat drawer from anywhere: questions off a terminal's conversation that leave it as it is. */
 function SideSlot() {
   const open = useSide(s => s.open), toggle = useSide(s => s.toggle)
-  // Side chats need the Duet server: an artifact page has none yet.
-  if (IN_ARTIFACT) return null
   return (
     <button className="rail-btn rail-side" aria-pressed={open} title={open ? '사이드 채팅 닫기 (⌘J)' : '사이드 채팅 (⌘J) · 메인 대화에서 갈라져 묻기'} onClick={toggle}>
       <MessagesSquare size={16} />사이드
@@ -252,7 +250,7 @@ export function App() {
       if (mod && shortcutKey(e).toLowerCase() === 'k') { e.preventDefault(); setPalette(!useApp.getState().paletteOpen) }
       else if (mod && e.key === '1') { e.preventDefault(); setTab('canvas') }
       else if (mod && e.key === '2') { e.preventDefault(); setTab('review') }
-      else if (mod && !IN_ARTIFACT && !e.shiftKey && !e.altKey && shortcutKey(e).toLowerCase() === 'j') { e.preventDefault(); useSide.getState().toggle() }
+      else if (mod && !e.shiftKey && !e.altKey && shortcutKey(e).toLowerCase() === 'j') { e.preventDefault(); useSide.getState().toggle() }
       else if (e.key === '?' && !isTypingTarget(e.target)) { e.preventDefault(); setHelp(h => !h) }
     }
     window.addEventListener('keydown', key)

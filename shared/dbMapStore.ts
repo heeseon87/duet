@@ -31,6 +31,8 @@ export type HeadDoc = {
 
 /** A document may hold 256 KiB; the rest is room for the database's own framing. */
 export const DOC_MAX = 250 * 1024
+/** Documents deleted in one write when a map is removed. */
+const REMOVE_BATCH = 50
 /** Tries for one change while other writers keep winning. */
 const ATTEMPTS = 6
 /** Before another try: a random wait that grows, so two writers on the same beat stop meeting each time. */
@@ -214,6 +216,47 @@ export class DbMapStore implements MapStore {
       if (expected !== undefined && h.revision !== expected) throw new MapStoreError('conflict', `지도가 그사이 rev ${h.revision}으로 바뀌어서 되돌리지 않았어.`)
       return { map: old.data.map, note: `rev ${revision} 복원` }
     })
+  }
+
+  /** The code the map is bound to, or none: kept on the head, outside the revisions, so it makes no revision. */
+  async setCode(name: string, code: MapCode | undefined): Promise<MapHead> {
+    const op = newId('code-')
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      if (attempt) await this.wait(backoff(attempt))
+      const { data: h, version } = await this.head(name)
+      // `updated` moves, so a page watching the heads hears of the new binding.
+      const { code: _old, ...rest } = { ...h, updated: this.now() }
+      try {
+        await this.write([{ op: 'set', path: headPath(name), ifVersion: version, data: code ? { ...rest, code } : rest }], `${op}-${attempt}`)
+        return { revision: h.revision, map: normalizeDecisions(h.map), updated: rest.updated, ...(code ? { code } : {}) }
+      } catch (e) {
+        if (!mismatch(e)) throw e
+      }
+    }
+    throw new MapStoreError('conflict', `${name} 지도가 다른 곳에서 계속 바뀌어서 쓰지 못했어. 다시 시도해 줘.`)
+  }
+
+  /**
+   * A map and all it holds. The head goes first, at the version read, so the list drops the map at once and a change
+   * made meanwhile stops the removal; then its revisions, threads and uploaded code, a batch at a time.
+   */
+  async remove(name: string): Promise<void> {
+    const { version } = await this.head(name)
+    try {
+      await this.db.write([{ op: 'delete', path: headPath(name), ifVersion: version }], newId('remove-'))
+    } catch (e) {
+      if (mismatch(e)) throw new MapStoreError('conflict', `${name} 지도가 그사이 바뀌어서 지우지 않았어. 다시 시도해 줘.`)
+      throw e
+    }
+    for (const collection of [`maps/${name}/revs`, `maps/${name}/threads`, `code/${name}/chunks`]) {
+      for (;;) {
+        const docs = await this.db.query(collection, { limit: REMOVE_BATCH })
+        if (!docs.length) break
+        await this.db.write(docs.map(d => ({ op: 'delete' as const, path: `${collection}/${d.id}`, ifVersion: d.version })), newId('remove-'))
+      }
+    }
+    const code = await this.db.get(`code/${name}`)
+    if (code) await this.db.write([{ op: 'delete', path: `code/${name}`, ifVersion: code.version }], newId('remove-'))
   }
 
   /** A thread closed or opened again, with the map list's count of open threads in the same write. */

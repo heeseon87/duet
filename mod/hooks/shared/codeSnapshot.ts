@@ -105,17 +105,7 @@ export async function takeSnapshot(g: SnapshotGit, o: { root: string; workspace:
   const flags = diffFlags({ ignoreWhitespace: true })
   // The working tree is read through the file system, which follows links: a file is read only when its real path is
   // in the repository and is not a secret there, so a link cannot carry a file from elsewhere (or a renamed key) out.
-  const realRoot = await g.realPath(root)
-  const worktree: WorktreeRead = async path => {
-    if (!realRoot || !isInside(path) || isSecret(path)) return undefined
-    const real = await g.realPath(`${root}/${path}`)
-    if (!real || !real.startsWith(realRoot + '/') || isSecret(real.slice(realRoot.length + 1))) return undefined
-    const size = await g.size(real)
-    if (size === undefined) return undefined
-    if (size > TEXT_MAX_BYTES) return { large: true }
-    const text = await g.readText(real)
-    return text === undefined ? undefined : { text }
-  }
+  const worktree = await worktreeReader(g, root)
 
   // The diff, cut into files: a diff longer than the runner keeps is asked for file by file.
   const whole = await g.run(root, ['diff', ...flags, ...plan.args])
@@ -190,9 +180,29 @@ export async function takeSnapshot(g: SnapshotGit, o: { root: string; workspace:
   }
 }
 
-type WorktreeRead = (path: string) => Promise<{ text?: string; large?: boolean } | undefined>
+export type WorktreeRead = (path: string) => Promise<{ text?: string; large?: boolean } | undefined>
 
-async function readAt(g: SnapshotGit, root: string, ref: string, path: string, worktree: WorktreeRead): Promise<string | undefined> {
+/**
+ * Reads files of the working tree, through the file system, which follows links: a file is read only when its real
+ * path is in the repository and is not a secret there, so a link cannot carry a file from elsewhere (or a renamed key)
+ * out. Past `max` bytes a file is only said to be large.
+ */
+export async function worktreeReader(g: SnapshotGit, root: string, max = TEXT_MAX_BYTES): Promise<WorktreeRead> {
+  const realRoot = await g.realPath(root)
+  return async path => {
+    if (!realRoot || !isInside(path) || isSecret(path)) return undefined
+    const real = await g.realPath(`${root}/${path}`)
+    if (!real || !real.startsWith(realRoot + '/') || isSecret(real.slice(realRoot.length + 1))) return undefined
+    const size = await g.size(real)
+    if (size === undefined) return undefined
+    if (size > max) return { large: true }
+    const text = await g.readText(real)
+    return text === undefined ? undefined : { text }
+  }
+}
+
+/** A file's text at a ref ('WORKTREE': on disk, through `worktree`); undefined for a secret or a path outside the tree. */
+export async function readAt(g: SnapshotGit, root: string, ref: string, path: string, worktree: WorktreeRead): Promise<string | undefined> {
   if (ref === 'WORKTREE') return (await worktree(path))?.text
   if (!isInside(path) || isSecret(path)) return undefined
   const r = await g.run(root, ['show', `${ref}:${path}`])

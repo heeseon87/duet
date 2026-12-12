@@ -3,10 +3,12 @@ import type { EngineInterface, HttpResponse, Register, Timer } from 'claude-code
 import { argsOf, artifactFor, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, linkOf, newMapOf, noRepo, notConnected, pinNote, runDuet, saidOf, statusText, unreachable, unreachableForPerson, waitingOf } from './duet'
 import type { ArtifactTarget, Held, Link, Maps, MapSummary, Waiting } from './duet'
 import { TOOLS } from './tools'
-import { artifactMailbox, artifactStore } from './artifactStore'
+import { artifactDb, artifactMailbox, artifactStore } from './artifactStore'
+import { importMaps, importText, workspaceSlug } from './shared/importMaps'
 import { startPage } from './page'
 import { snapshotGit, uploadCode, type Uploader } from './snapshots'
 import { applyOp } from './shared/mapOps'
+import type { ReadEnv } from './shared/terminalReads'
 import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
@@ -418,11 +420,46 @@ async function handleMail($: EngineInterface, box: Mailbox, seen: DbDoc<Mail>, a
   if (!d) return
   if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: expiredWhy(d.data) })
   // A map change is made now, in the order sent, whatever the terminal is doing.
-  else if (action === 'apply') { if (st.mail && d.data.op && (await box.take(d))) await applyOp(storeOf($, st.mail.slug), box, d.id, d.data.op, st.session) }
+  else if (action === 'apply') { if (st.mail && d.data.op && (await box.take(d))) await applyOp(storeOf($, st.mail.slug), box, d.id, d.data.op, st.session, readsOf($, st.mail.slug)) }
   else if (action === 'answer') { if (await box.take(d)) void answerMail($, box, d.id, d.data.text) }
   else if (action === 'run') { if (await box.take(d)) await runMail($, box, d) }
   else if (action === 'vouch') await box.vouch(d)
   else if (action === 'resume') st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
+}
+
+/**
+ * The repository reads the page asks this terminal for (terminalReads.ts): in the artifact's workspace, and in the code
+ * its maps are bound to that is on this computer.
+ */
+function readsOf($: EngineInterface, slug: string): ReadEnv {
+  return {
+    async run(cwd, cmd, args, o = {}) {
+      try {
+        const r = await $.process.run([cmd, ...args], { cwd, ...(o.env ? { env: o.env } : {}), timeoutMs: o.timeoutMs ?? 30_000 })
+        return { code: r.exitCode, stdout: r.stdout, stderr: r.stderr, cut: Boolean(r.isStdoutTruncated) }
+      } catch (e) {
+        // A program that is not installed (rg, gh) reads as the server's ENOENT, so the read falls back or says so.
+        return { code: 127, stdout: '', stderr: `ENOENT ${e instanceof Error ? e.message : String(e)}` }
+      }
+    },
+    git: snapshotGit($),
+    async roots() {
+      const target = await artifactTarget($)
+      if (!target || target.slug !== slug) return []
+      // The worktrees beside the workspace too: the review offers them as other code to bind a map to.
+      const trees = await $.process.run(['git', 'worktree', 'list', '--porcelain'], { cwd: target.workspace, timeoutMs: 10_000 }).catch(() => undefined)
+      const worktrees = (trees?.stdout ?? '').split('\n').filter(l => l.startsWith('worktree ')).map(l => l.slice(9))
+      const bound = (await storeOf($, slug).list()).flatMap(m => (m.code ? [m.code.root] : []))
+      const here = await Promise.all([...new Set(bound)].map(async r => ((await $.fs.exists(r)) ? r : undefined)))
+      return [...new Set([target.workspace, ...worktrees, ...here.filter((r): r is string => Boolean(r))])]
+    },
+    upload: () => shareCode($),
+    async workspace() {
+      const target = await artifactTarget($)
+      return target?.slug === slug ? target.workspace : undefined
+    },
+    tools: gitToolEnv((cwd, argv) => $.process.run(['git', ...argv], { cwd, timeoutMs: 15_000 }).then(r => ({ ok: r.exitCode === 0, out: r.stdout })), p => $.fs.exists(p)),
+  }
 }
 
 function expiredWhy(m: Mail): string {
@@ -454,11 +491,35 @@ async function runMail($: EngineInterface, box: Mailbox, d: DbDoc<Mail>) {
   }
 }
 
-/** Uploads the maps' code to the bound artifact, in the background (snapshots.ts). */
-function shareCode($: EngineInterface) {
+/**
+ * `/duet import`: the maps the local Duet server kept for this folder's workspace, moved into its artifact once
+ * (importMaps.ts), with their revisions, threads and the person's side chats. The files stay.
+ */
+async function importHere($: EngineInterface): Promise<string> {
+  const target = await artifactTarget($)
+  if (!target) return '이 폴더는 Duet 아티팩트에 묶여 있지 않아. 옮길 곳이 없어.'
+  const slug = await workspaceSlug(target.workspace)
+  const dir = `${st.duetHome}/canvas/${slug}`
+  if (!(await $.fs.exists(dir))) return `옮길 로컬 지도가 없어 (${dir}).`
+  const db = artifactDb($, target.slug)
+  const report = await importMaps({
+    fs: {
+      list: p => $.fs.list(p).then(es => es.filter(x => x.kind === 'file').map(x => x.name), () => []),
+      read: p => $.fs.read(p).catch(() => undefined),
+    },
+    db, me: await db.whoami(), dir, sidesFile: `${st.duetHome}/side/${slug}.json`,
+    // Paced, so a workspace of a few hundred maps stays under the database's rate limit.
+    pause: () => $.clock.sleep(300),
+    progress: line => $.ui.log(`Duet 가져오기 · ${line}`),
+  })
+  return importText(report, dir)
+}
+
+/** Uploads the maps' code to the bound artifact, in the background (snapshots.ts); resolves when this call's part ends. */
+function shareCode($: EngineInterface): Promise<void> {
   const mail = st.mail
-  if (!st.isOn || !mail) return
-  void artifactTarget($).then(target => {
+  if (!st.isOn || !mail) return Promise.resolve()
+  return artifactTarget($).then(target => {
     if (!target || target.slug !== mail.slug) return
     return uploadCode(st.uploader, {
       store: storeOf($, target.slug), db: mail.db, workspace: target.workspace, by: { terminal: st.session, label: st.label },
@@ -614,13 +675,14 @@ export const register: Register = on => {
     st.duetHome = duetHomeOf(await $.env.get('DUET_HOME'), await $.env.get('HOME'), await $.env.get('USERPROFILE'))
     st.envToken = await $.env.get('DUET_TOKEN')
     // Nothing connects until the person runs /duet: no poll, no tools, no status line.
-    await $.command.register({ name: 'duet', description: 'Duet에 연결하고 기준 지도를 고정해: /duet [지도 이름이나 제목 | new <이름> [제목](빈 지도 만들기) | off(연결 끊기)]', argumentHint: '[지도 | new <이름> [제목] | off]' }).catch(() => undefined)
+    await $.command.register({ name: 'duet', description: 'Duet에 연결하고 기준 지도를 고정해: /duet [지도 이름이나 제목 | new <이름> [제목](빈 지도 만들기) | import(로컬 지도를 아티팩트로 옮기기) | off(연결 끊기)]', argumentHint: '[지도 | new <이름> [제목] | import | off]' }).catch(() => undefined)
     return next(e)
   })
 
   // `/duet` connects and shows the pin and the maps, `/duet <map>` connects and pins one, `/duet off` unpins and disconnects;
   // the model hears of a change with the answer.
   on('command.run', { command: 'duet' }, async ($, e) => {
+    if (e.args.trim() === 'import') return { text: await importHere($) }
     // `/duet new <name> [title]` makes an empty map without a model turn, asks its diagram, and pins it.
     const made = newMapOf(e.args)
     if (made !== undefined) {

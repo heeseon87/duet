@@ -10,6 +10,7 @@ import type { CanvasThread, ContextItem, DiffSource, ReviewComment, ReviewRepo, 
 import { decisionOfTarget, deliveryOf, fileOfRef, openerOf, type CanvasDecision, type CanvasPatch, type CanvasRevision, type Delivery } from '../shared/canvas.ts'
 import { bindingOf, lastTurn, type SideChat } from '../shared/side.ts'
 import { refBase } from '../shared/mapFiles.ts'
+import { StatusError } from '../shared/gitReads.ts'
 import { DUET_HOME, HttpError, readJson, writeJson, ensureDir, newId, slugOf } from './util.ts'
 import { codeHere, gitInfo, grep, headAt, listFiles, log as gitLog, readAt, repoOf, toplevel, workspaceName, currentBranch, mainRoot } from './git/repo.ts'
 import { computeDiff } from './git/diff.ts'
@@ -297,7 +298,8 @@ const server = createServer(async (req, res) => {
     const out = await r.handler({ req, res, url, params })
     if (!res.headersSent) send(res, 200, out ?? { ok: true })
   } catch (e) {
-    const status = e instanceof HttpError ? e.status : 500
+    // A shared read (git, PR) throws the class the server's own errors extend.
+    const status = e instanceof StatusError ? e.status : 500
     if (status === 500) console.error(e)
     if (!res.headersSent) send(res, status, { error: (e as Error).message })
   }

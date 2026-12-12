@@ -1,10 +1,25 @@
 import { describe, expect, it } from 'vitest'
 import { DbMapStore, headPath, threadPath, type HeadDoc } from '../shared/dbMapStore.ts'
-import { actionOf, Mailbox, mailPath, OP_TTL_MS, planInbox, type Mail, type MapOp } from '../shared/mailbox.ts'
+import { actionOf, fileComment, Mailbox, mailPath, OP_TTL_MS, planInbox, sidesPath, type Mail, type MapOp } from '../shared/mailbox.ts'
 import { applyOp } from '../shared/mapOps.ts'
 import type { DbDoc } from '../shared/artifactDb.ts'
 import type { CanvasThread } from '../shared/protocol.ts'
 import { MemDb } from './memDb.ts'
+import type { ReadEnv } from '../shared/terminalReads.ts'
+import type { MapCode } from '../shared/protocol.ts'
+
+/** A terminal whose workspace is /ws, beside a worktree /ws-wt: the trees it reads and binds. */
+function readsAt(uploads: string[] = []): ReadEnv {
+  const codeOf = (root: string): MapCode => ({ root, set: 1, source: { kind: 'branch', base: 'abc', compare: 'WORKTREE' } })
+  return {
+    run: async () => ({ code: 0, stdout: '', stderr: '' }),
+    git: { run: async () => ({ ok: true, out: '' }), readText: async () => undefined, size: async () => undefined, realPath: async () => undefined },
+    roots: async () => ['/ws', '/ws-wt'],
+    upload: async () => { uploads.push('up') },
+    workspace: async () => '/ws',
+    tools: { codeHere: async (cwd: string) => codeOf(cwd) } as unknown as ReadEnv['tools'],
+  }
+}
 
 const why = { text: '요구사항을 아는 사람만 정할 수 있어.', tags: ['context' as const] }
 
@@ -23,11 +38,11 @@ async function setup() {
   })
   const box = new Mailbox(db, db.me)
   /** Posts an op as the page does, then applies it as the mod does; resolves to the ended mail. */
-  const send = async (op: MapOp) => {
+  const send = async (op: MapOp, reads?: ReadEnv) => {
     const id = await box.post({ kind: 'op', to: 'T1', text: op.op, op })
     const d = (await db.get<Mail>(`${mailPath(db.me)}/${id}`))!
     expect(await box.take(d)).toBe(true)
-    await applyOp(store, box, id, op, 'T1')
+    await applyOp(store, box, id, op, 'T1', reads)
     return (await db.get<Mail>(`${mailPath(db.me)}/${id}`))!.data
   }
   const head = async () => (await db.get<HeadDoc>(headPath('orders')))!.data
@@ -122,5 +137,62 @@ describe('an op in the inbox', () => {
     expect(actionOf(doc({}, now - OP_TTL_MS - 1), now, false)).toBe('expire')
     expect(actionOf(doc({ state: 'taken' }, now), now, false)).toBe('skip')
     expect(actionOf(doc({ state: 'taken' }, now - OP_TTL_MS - 1), now, false)).toBe('expire')
+  })
+})
+
+describe('maps made, bound and removed from the page', () => {
+  it('makes a map bound to the workspace, as one made in the browser is', async () => {
+    const { store, send } = await setup()
+    const m = await send({ op: 'create', map: 'pay', diagram: 'class', title: '결제' }, readsAt())
+    expect(m).toMatchObject({ state: 'done', result: { revision: 1 } })
+    expect(await store.get('pay')).toMatchObject({ revision: 1, code: { root: '/ws' } })
+    const again = await send({ op: 'create', map: 'pay', diagram: 'class', title: '결제' }, readsAt())
+    expect(again).toMatchObject({ status: 409 })
+  })
+
+  it('binds a map to another tree it reads, unbinds it, and refuses a tree it does not read', async () => {
+    const { store, send } = await setup()
+    const uploads: string[] = []
+    const source = { kind: 'branch' as const, base: 'main', compare: 'WORKTREE' }
+    expect(await send({ op: 'code', map: 'orders', root: '/ws-wt', source }, readsAt(uploads))).toMatchObject({ state: 'done' })
+    expect((await store.get('orders')).code).toMatchObject({ root: '/ws-wt', source })
+    expect(uploads).toEqual(['up'])
+    expect(await send({ op: 'code', map: 'orders', root: '/elsewhere' }, readsAt())).toMatchObject({ status: 404 })
+    expect(await send({ op: 'code', map: 'orders', source: null }, readsAt())).toMatchObject({ state: 'done' })
+    expect((await store.get('orders')).code).toBeUndefined()
+    expect((await store.get('orders')).revision).toBe(1)
+  })
+
+  it('removes a map with its revisions, threads and uploaded code', async () => {
+    const { db, store, send } = await setup()
+    await store.addThreadItem('orders', { target: 'Order', who: 'person', text: '왜?' })
+    await db.write([{ op: 'set', path: 'code/orders', data: { gen: 'g' } }, { op: 'set', path: 'code/orders/chunks/g-000', data: { text: 'x' } }])
+    expect(await send({ op: 'remove', map: 'orders' })).toMatchObject({ state: 'done' })
+    expect(await store.list()).toEqual([])
+    expect(await db.query('maps/orders/revs')).toEqual([])
+    expect(await db.query('maps/orders/threads')).toEqual([])
+    expect(await db.get('code/orders')).toBeNull()
+    expect(await db.query('code/orders/chunks')).toEqual([])
+    expect(await send({ op: 'remove', map: 'orders' })).toMatchObject({ status: 404 })
+  })
+})
+
+describe('side chats on the artifact page', () => {
+  it('sends a decision with the side questions asked about it', async () => {
+    const { db, send } = await setup()
+    const turn = { id: 'm-1', question: '재시도하면 중복 결제가 생겨?', terminal: 'T1', terminalLabel: 't', at: 1, reply: { kind: 'answer' as const, text: '멱등 키가 있으면 안 생겨.', at: 2 } }
+    await db.write([{ op: 'set', path: `${sidesPath(db.me)}/s-1`, data: { id: 's-1', about: { map: 'orders', target: 'D1-a' }, turns: [turn], created: 1 } }])
+    const m = await send({ op: 'choose', map: 'orders', decision: 'D1', option: 'D1-a', notify: true })
+    const prompt = (await db.get<Mail>(`${mailPath(db.me)}/${m.result!.promptId}`))!.data.text
+    expect(prompt).toContain('재시도하면 중복 결제가 생겨?')
+    expect(prompt).toContain('멱등 키가 있으면 안 생겨.')
+  })
+
+  it('files a side chat taken to the main conversation with its question, and runs its whole Q&A', async () => {
+    const { store } = await setup()
+    const r = await fileComment(store, { map: 'orders', target: 'D1', prompt: '[Duet 사이드 채팅] 전부' }, 'm-9', '사이드 채팅에서 메인 대화로: 왜?', 'T1')
+    expect(r.prompt).toContain('[Duet 사이드 채팅] 전부')
+    const t = (await store.threads('orders')).find(x => x.id === r.origin.threadId)!
+    expect(t.items[0]!.text).toBe('사이드 채팅에서 메인 대화로: 왜?')
   })
 })

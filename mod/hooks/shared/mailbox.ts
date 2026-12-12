@@ -7,8 +7,10 @@
 // The terminals list, by contrast, is shared (`terminals/{session}`): it is what the page shows, never read back here.
 import { DbError, type Db, type DbDoc, type DbWhere } from './artifactDb'
 import type { CanvasPatch } from './canvas'
+import type { DiffSource } from './protocol'
 import type { MapStore } from './mapStore'
 import { commentPrompt } from './prompt'
+import type { SideChat } from './side'
 
 /**
  * queued: sent, no terminal took it. taken: a terminal took it (a prompt runs once the session is idle).
@@ -20,10 +22,11 @@ export type MailState = 'queued' | 'taken' | 'working' | 'done' | 'lost'
 export type MailOrigin = { map: string; threadId: string }
 
 /**
- * A comment on a map, sent from the page: the page writes nothing under `maps` (its db has no versions to guard a
+ * A comment on a map, sent from the page. `prompt`: what the terminal reads instead of the person's words (a side chat
+ * taken to the main conversation keeps its question on the thread and sends its whole Q&A).: the page writes nothing under `maps` (its db has no versions to guard a
  * write with), so the mod that takes the mail files the person's item on the thread, then reads the prompt from it.
  */
-export type MailComment = { map: string; target: string; threadId?: string }
+export type MailComment = { map: string; target: string; threadId?: string; prompt?: string }
 
 /**
  * A change to a map the page asks for: the page's db has no document versions, so the page writes nothing under
@@ -35,9 +38,30 @@ export type MapOp =
   | { op: 'decided'; map: string; decisions: string[] }
   | { op: 'restore'; map: string; revision: number; expected?: number }
   | { op: 'thread'; map: string; threadId: string; state: 'open' | 'resolved' }
+  | { op: 'git'; root: string; read: GitRead }
+  | { op: 'create'; map: string; diagram: 'class' | 'sequence'; title: string; context?: string; source?: DiffSource }
+  | { op: 'remove'; map: string }
+  | { op: 'code'; map: string; root?: string; source?: DiffSource | null; here?: boolean; guess?: boolean }
 
-/** What a change did, kept small (never the map): its revision, why it did not validate, the prompt it sent. */
-export type OpResult = { revision?: number; errors?: string[]; notes?: string[]; sent?: string[]; promptId?: string }
+/**
+ * A read of a repository the page asks a terminal for (`op: 'git'`), as the server's `/api/git/*` routes answer it:
+ * the terminal's tree, which no snapshot holds. `upload`: upload the maps' code now, as at a turn's end.
+ */
+export type GitRead =
+  | { read: 'info' }
+  | { read: 'files' }
+  | { read: 'log'; ref?: string; limit?: number }
+  | { read: 'grep'; q: string }
+  | { read: 'prs' }
+  | { read: 'pr'; number?: number }
+  | { read: 'file'; ref: string; path: string }
+  | { read: 'upload' }
+
+/**
+ * What a change did, kept small (never the map): its revision, why it did not validate, the prompt it sent. A read's
+ * answer is `value`, cut to fit one document (`cut`).
+ */
+export type OpResult = { revision?: number; errors?: string[]; notes?: string[]; sent?: string[]; promptId?: string; value?: unknown; cut?: boolean }
 
 /** A change the mod has not taken in this long is not made: the page has told the person it failed by then. */
 export const OP_TTL_MS = 20_000
@@ -109,6 +133,8 @@ export const REPLY_MAX = 1500
 
 export const mailPath = (me: string) => `data/users/${me}/lists/mail`
 export const presencePath = (me: string) => `data/users/${me}/presence`
+/** The person's side chats, which only their page writes; a decision told to Claude carries their digest. */
+export const sidesPath = (me: string) => `data/users/${me}/lists/sides`
 export const terminalPath = (session: string) => `terminals/${session}`
 
 const FINAL: MailState[] = ['done', 'lost']
@@ -238,6 +264,11 @@ export class Mailbox {
     throw new DbError('conflict', `mail ${id} kept changing`)
   }
 
+  /** The person's side chats. */
+  async sideChats(): Promise<SideChat[]> {
+    return (await this.db.query<SideChat>(sidesPath(this.me))).map(d => d.data)
+  }
+
   /** When the person's page last said it is open: by the database's clock (the page may run on another machine). */
   async presenceAt(): Promise<number | undefined> {
     const d = await this.db.get<{ at?: unknown }>(presencePath(this.me))
@@ -278,7 +309,7 @@ export async function fileComment(store: MapStore, c: MailComment, mailId: strin
   const filed = (await store.threads(c.map)).find(t => t.items.some(i => i.messageId === mailId))
   const thread = filed ?? await store.addThreadItem(c.map, { threadId: c.threadId, target: c.target, who: 'person', text, terminal, messageId: mailId })
   const head = await store.get(c.map)
-  const prompt = commentPrompt({ title: head.map.title, name: c.map, revision: head.revision, target: c.target, targetLabel: thread.targetLabel, threadId: thread.id, text })
+  const prompt = commentPrompt({ title: head.map.title, name: c.map, revision: head.revision, target: c.target, targetLabel: thread.targetLabel, threadId: thread.id, text: c.prompt ?? text })
   return { prompt, origin: { map: c.map, threadId: thread.id } }
 }
 
