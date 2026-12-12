@@ -4,6 +4,7 @@
 // that a Bash-running terminal will run can come only from the person who runs that terminal.
 // The terminals list, by contrast, is shared (`terminals/{session}`): it is what the page shows, never read back here.
 import { DbError, type Db, type DbDoc, type DbWhere } from './artifactDb.ts'
+import type { CanvasPatch } from './canvas.ts'
 import type { MapStore } from './mapStore.ts'
 import { commentPrompt } from './prompt.ts'
 
@@ -23,11 +24,28 @@ export type MailOrigin = { map: string; threadId: string }
 export type MailComment = { map: string; target: string; threadId?: string }
 
 /**
+ * A change to a map the page asks for: the page's db has no document versions, so the page writes nothing under
+ * `maps` and the mod makes the change with a version-checked write. `expected` (restore): the revision the person saw.
+ */
+export type MapOp =
+  | { op: 'patch'; map: string; patch: CanvasPatch; note?: string; baseRevision?: number }
+  | { op: 'choose'; map: string; decision: string; option: string | null; rationale?: string; notify?: boolean }
+  | { op: 'decided'; map: string; decisions: string[] }
+  | { op: 'restore'; map: string; revision: number; expected?: number }
+  | { op: 'thread'; map: string; threadId: string; state: 'open' | 'resolved' }
+
+/** What a change did, kept small (never the map): its revision, why it did not validate, the prompt it sent. */
+export type OpResult = { revision?: number; errors?: string[]; notes?: string[]; sent?: string[]; promptId?: string }
+
+/** A change the mod has not taken in this long is not made: the page has told the person it failed by then. */
+export const OP_TTL_MS = 20_000
+
+/**
  * One mail. `to` is the terminal's session id. A prompt's `text` is the whole prompt, composed by the sender;
  * an ask's is the side question, which a fork of the conversation answers at once.
  */
 export type Mail = {
-  kind: 'prompt' | 'ask'
+  kind: 'prompt' | 'ask' | 'op'
   to: string
   text: string
   state: MailState
@@ -35,6 +53,9 @@ export type Mail = {
   origin?: MailOrigin
   /** A comment: `text` is the person's words, which the mod files on the thread before it runs the prompt. */
   comment?: MailComment
+  /** An op: the change the mod makes as it sees it, whatever the terminal is doing; `result` is what it did. */
+  op?: MapOp
+  result?: OpResult
   answer?: string
   /** Why an ask got no answer, or why a mail was lost. */
   reason?: string
@@ -49,7 +70,7 @@ export function newMailId(at = Date.now()): string {
 }
 
 /** What `terminals/{session}` shows of a terminal: written on a change, and as a heartbeat. */
-export type TerminalDoc = { label: string; cwd: string; pin?: string; isWorking: boolean; seenAt: number; owner: string }
+export type TerminalDoc = { label: string; cwd: string; pin?: string; isWorking: boolean; seenAt: number; owner: string; ops?: boolean }
 
 /** A terminal is live while its heartbeat (every BEAT_MS) is this recent. */
 export const LIVE_MS = 75_000
@@ -102,11 +123,16 @@ export function isStale(d: DbDoc<Mail>, now: number): boolean {
 }
 
 /** What a terminal does with one mail of its inbox, given whether it holds a prompt already. */
-export type MailAction = 'expire' | 'answer' | 'run' | 'resume' | 'wait' | 'vouch' | 'skip'
+export type MailAction = 'expire' | 'answer' | 'apply' | 'run' | 'resume' | 'wait' | 'vouch' | 'skip'
 
 export function actionOf(d: DbDoc<Mail>, now: number, isHolding: boolean): MailAction {
   const m = d.data
-  if (typeof m.text !== 'string' || (m.kind !== 'prompt' && m.kind !== 'ask')) return 'skip'
+  if (typeof m.text !== 'string' || (m.kind !== 'prompt' && m.kind !== 'ask' && m.kind !== 'op')) return 'skip'
+  // A change is made at sight, a prompt held or not; one taken and left unfinished (the mod stopped) is not made later.
+  if (m.kind === 'op') {
+    if (now - (d.updatedAt ?? m.sentAt) > OP_TTL_MS) return 'expire'
+    return m.state === 'queued' && m.op ? 'apply' : 'skip'
+  }
   if ((m.state === 'queued' || (m.kind === 'ask' && m.state === 'taken')) && isStale(d, now)) return 'expire'
   if (m.kind === 'ask') return m.state === 'queued' ? 'answer' : 'skip'
   if (m.state === 'queued') return !isHolding ? 'run' : now - (d.updatedAt ?? m.sentAt) > VOUCH_MS ? 'vouch' : 'wait'
@@ -144,10 +170,10 @@ export class Mailbox {
    * Sends one mail; resolves to its id. A prompt from a thread names its id first (`newMailId`), since the person's
    * thread item carries it as `messageId` and must be written before the mail.
    */
-  async post(m: { kind: Mail['kind']; to: string; text: string; origin?: MailOrigin; comment?: MailComment; id?: string }): Promise<string> {
+  async post(m: { kind: Mail['kind']; to: string; text: string; origin?: MailOrigin; comment?: MailComment; op?: MapOp; id?: string }): Promise<string> {
     const at = this.now()
     const id = m.id ?? newMailId(at)
-    const mail: Mail = { kind: m.kind, to: m.to, text: m.text, state: 'queued', sentAt: at, ...(m.origin ? { origin: m.origin } : {}), ...(m.comment ? { comment: m.comment } : {}) }
+    const mail: Mail = { kind: m.kind, to: m.to, text: m.text, state: 'queued', sentAt: at, ...(m.origin ? { origin: m.origin } : {}), ...(m.comment ? { comment: m.comment } : {}), ...(m.op ? { op: m.op } : {}) }
     await this.db.write([{ op: 'set', path: `${mailPath(this.me)}/${id}`, data: mail }])
     return id
   }

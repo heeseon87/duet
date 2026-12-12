@@ -7,10 +7,10 @@
 // its own mailbox and presence. A comment goes as mail too, and the mod files it on its thread.
 import type { Db, DbOp, DbWhere } from '../../shared/artifactDb.ts'
 import { DbError } from '../../shared/artifactDb.ts'
-import { deliveryOf, type CanvasRevision, type Delivery, type PromptState } from '../../shared/canvas.ts'
+import { deliveryOf, type CanvasPatch, type CanvasRevision, type Delivery, type PromptState } from '../../shared/canvas.ts'
 import { DbMapStore, revPath } from '../../shared/dbMapStore.ts'
 import { MapStoreError } from '../../shared/mapStore.ts'
-import { liveTerminals, Mailbox, mailPath, PRESENCE_MS, type Mail, type TerminalDoc } from '../../shared/mailbox.ts'
+import { liveTerminals, Mailbox, mailPath, OP_TTL_MS, PRESENCE_MS, type Mail, type MapOp, type OpResult, type TerminalDoc } from '../../shared/mailbox.ts'
 import { composePrompt } from '../../shared/prompt.ts'
 import type { CanvasThread, ContextItem, DiffSource, GitInfo, ReviewComment, ServerEvent, TerminalInfo, Workspace } from '../../shared/protocol.ts'
 import { hashOf, readBody, snapshotDiff, snapshotText, type CodeBody, type CodeHead } from '../../shared/codeSnapshot.ts'
@@ -67,7 +67,7 @@ export const useSnapshots = create<{ heads: Record<string, CodeHead>; isLive: bo
 export class NotHere extends Error {
   readonly status = 501
   constructor() {
-    super('아티팩트 화면에서는 아직 이 기능을 쓸 수 없어. 지도 보기, 코멘트, 터미널로 보내기만 돼.')
+    super('아티팩트 화면에서는 아직 이 기능을 쓸 수 없어.')
   }
 }
 
@@ -218,6 +218,49 @@ function context(): Promise<Ctx> {
 
 const httpError = (status: number, message: string) => Object.assign(new Error(message), { status })
 
+/** The live terminals of the viewer whose mod makes map changes (`ops`): an older mod skips that mail. */
+const changers = (me: string) => liveTerminals(terminalDocs, me, Date.now()).filter(t => t.ops)
+const OLD_MOD = '이 터미널의 Duet mod가 지도 변경 요청을 모르는 옛 버전이야. 터미널을 새로 띄워 줘.'
+
+/** The terminal a map change goes to: the one picked when it can, else any live one of the viewer's that can. */
+function changerOf(me: string, picked: unknown): string {
+  const t = changers(me).find(x => x.id === picked) ?? changers(me)[0]
+  if (t) return t.id
+  if (terminalsNow(me).length) throw httpError(409, OLD_MOD)
+  throw httpError(409, '아티팩트 화면에서 지도를 고치려면 연결된 터미널이 있어야 해. Claude Code 터미널에서 /duet을 켜 줘.')
+}
+
+/** The picked terminal, refused as the server refuses one, and refused when its mod cannot make map changes. */
+function changeTargetOf(me: string, picked: unknown): string {
+  const to = targetOf(me, picked)
+  if (!changers(me).some(t => t.id === to)) throw httpError(409, OLD_MOD)
+  return to
+}
+
+/**
+ * How long the page waits: a little longer than a mod keeps an untaken change, so a change is never made after the
+ * page gave up on it; once a terminal took it, until it ends (a choice told to Claude makes several writes).
+ */
+const OP_WAIT_MS = OP_TTL_MS + 10_000
+const OP_TAKEN_WAIT_MS = 90_000
+
+/** Sends a map change to a terminal's mod and waits for what it did: a refusal comes back as the server's would. */
+async function changeMap(c: Ctx, op: MapOp, to: string): Promise<OpResult> {
+  const id = await c.box.post({ kind: 'op', to, text: op.op, op })
+  const path = `${mailPath(c.me)}/${id}`
+  const sent = Date.now()
+  let until = sent + OP_WAIT_MS
+  while (Date.now() < until) {
+    await new Promise(r => setTimeout(r, 700))
+    const m = (await c.port.get<Mail>(path))?.data
+    if (m?.state === 'taken') until = sent + OP_TAKEN_WAIT_MS
+    if (!m || (m.state !== 'done' && m.state !== 'lost')) continue
+    if (m.state === 'lost' || m.reason) throw httpError(m.status ?? 503, m.reason ?? '터미널이 이 변경을 하지 못했어')
+    return m.result ?? {}
+  }
+  throw httpError(504, '터미널이 제때 지도를 고치지 못했어. 터미널이 살아 있는지 확인해 줘.')
+}
+
 /** The terminal a send goes to, as the server refuses one: none picked, or not live and the viewer's. */
 function targetOf(me: string, id: unknown): string {
   if (typeof id !== 'string' || !id) throw httpError(409, '연결된 터미널이 없어. Claude Code 터미널에서 /duet을 켜 줘.')
@@ -225,7 +268,7 @@ function targetOf(me: string, id: unknown): string {
   return id
 }
 
-const STATUS: Record<string, number> = { bad_name: 400, not_found: 404, exists: 409, conflict: 409, too_large: 413 }
+const STATUS: Record<string, number> = { bad_name: 400, invalid: 400, not_found: 404, exists: 409, conflict: 409, too_large: 413 }
 
 // ---------------------------------------------------------------- what the db holds now
 
@@ -233,7 +276,7 @@ const STATUS: Record<string, number> = { bad_name: 400, not_found: 404, exists: 
 let mail = new Map<string, Mail>()
 /** The terminals list as the db last gave it; filtered to the live ones of the viewer at each read. */
 let terminalDocs: { id: string; data: Partial<TerminalDoc> }[] = []
-let heads = new Map<string, { revision: number; openThreads: number; updated: number }>()
+let heads = new Map<string, { revision: number; openThreads: number; updated: number; by?: 'agent' | 'person' }>()
 
 function terminalsNow(me: string): TerminalInfo[] {
   return liveTerminals(terminalDocs, me, Date.now()).map(t => ({
@@ -246,7 +289,7 @@ function liveOf(id: string): PromptState | undefined {
   const m = mail.get(id)
   if (!m) return undefined
   if (m.state === 'queued') {
-    const queued = [...mail.entries()].filter(([, x]) => x.state === 'queued' && x.to === m.to).sort((a, b) => a[1].sentAt - b[1].sentAt)
+    const queued = [...mail.entries()].filter(([, x]) => x.state === 'queued' && x.to === m.to && x.kind !== 'op').sort((a, b) => a[1].sentAt - b[1].sentAt)
     return { state: 'queued', position: queued.findIndex(([k]) => k === id) + 1 }
   }
   if (m.state === 'taken') return { state: 'delivered' }
@@ -300,6 +343,12 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
   const b = (body ?? {}) as Record<string, unknown>
   const exact = await reviewCall(c, `${method} ${url.pathname.slice('/api'.length)}`, url, b)
   if (exact) return exact.value
+  // A thread's id is no number, so the route pattern does not name this one.
+  if (method === 'POST' && parts[1] === 'canvas' && parts[3] === 'threads' && parts.length === 5) {
+    const state = b.state === 'resolved' ? 'resolved' : 'open'
+    await changeMap(c, { op: 'thread', map: parts[2]!, threadId: parts[4]!, state }, changerOf(c.me, b.terminalId))
+    return { ok: true }
+  }
   switch (route) {
     case 'GET /workspaces': return [await pageWorkspace(c)]
     case 'POST /workspaces': return pageWorkspace(c)
@@ -328,6 +377,27 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
       const rev = await c.port.get<CanvasRevision>(revPath(parts[2]!, Number(parts[4])))
       if (!rev) throw httpError(404, `rev ${parts[4]}이 없어`)
       return { revision: rev.data.revision, map: rev.data.map }
+    }
+    case 'POST /canvas/:/patch': {
+      const r = await changeMap(c, { op: 'patch', map: parts[2]!, patch: b.patch as CanvasPatch, ...(typeof b.note === 'string' ? { note: b.note } : {}), ...(typeof b.baseRevision === 'number' ? { baseRevision: b.baseRevision } : {}) }, changerOf(c.me, b.terminalId))
+      return r.errors ? { ok: false, errors: r.errors, notes: r.notes, revision: r.revision } : { ok: true, revision: r.revision, notes: r.notes }
+    }
+    case 'POST /canvas/:/choose': {
+      const option = typeof b.option === 'string' ? b.option : null
+      const notify = Boolean(b.notify) && option !== null
+      // Told to Claude: refused before anything is written when no terminal takes it, as the server does.
+      const to = notify ? changeTargetOf(c.me, b.terminalId) : changerOf(c.me, b.terminalId)
+      const r = await changeMap(c, { op: 'choose', map: parts[2]!, decision: String(b.decision ?? ''), option, ...(typeof b.rationale === 'string' ? { rationale: b.rationale } : {}), notify }, to)
+      return { revision: r.revision, ...(notify ? { terminalId: to, messageId: r.promptId } : {}) }
+    }
+    case 'POST /canvas/:/decided': {
+      const to = changeTargetOf(c.me, b.terminalId)
+      const r = await changeMap(c, { op: 'decided', map: parts[2]!, decisions: (b.decisions as string[] | undefined) ?? [] }, to)
+      return { sent: r.sent ?? [], terminalId: to, messageId: r.promptId }
+    }
+    case 'POST /canvas/:/restore': {
+      const r = await changeMap(c, { op: 'restore', map: parts[2]!, revision: Number(b.revision), ...(typeof b.expected === 'number' ? { expected: b.expected } : {}) }, changerOf(c.me, b.terminalId))
+      return { revision: r.revision }
     }
     case 'POST /canvas/:/comment': {
       const text = typeof b.text === 'string' ? b.text.trim() : ''
@@ -379,8 +449,8 @@ export function startDbEvents(send: Emit, online: (ok: boolean) => void) {
       // A copy from an earlier visit is not what the db holds: wait for its answer.
       if (s.metadata.fromCache) return
       const next = new Map(s.docs.map(d => {
-        const h = d.data() as { revision: number; openThreads: number; updated: number }
-        return [d.id, { revision: h.revision, openThreads: h.openThreads, updated: h.updated }]
+        const h = d.data() as { revision: number; openThreads: number; updated: number; by?: 'agent' | 'person' }
+        return [d.id, { revision: h.revision, openThreads: h.openThreads, updated: h.updated, by: h.by }]
       }))
       const before = heads
       heads = next
@@ -389,7 +459,8 @@ export function startDbEvents(send: Emit, online: (ok: boolean) => void) {
       for (const [name, h] of next) {
         const b = before.get(name)
         if (b && (b.revision !== h.revision || b.openThreads !== h.openThreads || b.updated !== h.updated)) {
-          send({ topic: 'canvas', workspace: wsNow(), name, revision: h.revision, by: 'agent' })
+          // The person's own change (made by a mod for the page) is not news from the agent.
+          send({ topic: 'canvas', workspace: wsNow(), name, revision: h.revision, by: b.revision !== h.revision && h.by === 'person' ? 'person' : 'agent' })
         }
       }
     }, lost)

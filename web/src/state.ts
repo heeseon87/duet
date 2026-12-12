@@ -113,10 +113,12 @@ export const local = store
 
 setPalette(useApp.getState().codePalette)
 
-// A feature the artifact page cannot do yet throws 501. Callers that catch already say so; for the rest, say it here.
+// On an artifact page a request can be refused where the server never refuses it: a feature it cannot do yet (501),
+// a map change with no terminal to make it (409), a terminal that did not answer in time. Callers that catch already
+// say so; for the rest, say it here.
 if (IN_ARTIFACT) {
   window.addEventListener('unhandledrejection', e => {
-    if (e.reason instanceof ApiError && e.reason.status === 501) {
+    if (e.reason instanceof ApiError) {
       e.preventDefault()
       useApp.getState().toast(e.reason.message, 'error')
     }

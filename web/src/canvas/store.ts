@@ -392,12 +392,19 @@ export const useCanvas = create<CanvasState>((set, get) => ({
   decide: async (decision, option, rationale, send) => {
     const w = ws(), name = get().name
     if (!w || !name) return undefined
-    const cur = await api.post<{ revision: number }>(`/api/canvas/${name}/choose`, { ws: w, decision, option, rationale })
-      .catch((e: Error) => { useApp.getState().toast(e.message, 'error') })
-    if (!cur) return undefined
     const p = pendingOf(w, name)
     const to = sendingTo(useApp.getState())
+    // Kept for Claude before the request: on an artifact page it takes seconds, and the mode may close (or the tab
+    // shut) meanwhile. Telling a choice that did not land is harmless, since only made decisions are told.
     setPending(w, name, { ids: withDecision(p.ids, decision, send), to: send && 'terminal' in to ? { terminalId: to.terminal } : p.to })
+    // The terminal that will be told makes the choice too, so it makes it before it tells it.
+    const cur = await api.post<{ revision: number }>(`/api/canvas/${name}/choose`, { ws: w, decision, option, rationale, ...('terminal' in to ? { terminalId: to.terminal } : {}) })
+      .catch((e: Error) => { useApp.getState().toast(e.message, 'error') })
+    if (!cur) {
+      const q = pendingOf(w, name)
+      setPending(w, name, { ...q, ids: withDecision(q.ids, decision, false) })
+      return undefined
+    }
     get().acknowledge()
     return cur.revision
   },
@@ -406,7 +413,12 @@ export const useCanvas = create<CanvasState>((set, get) => ({
     const w = ws(), name = get().name
     // Another revision since (the agent's, or another edit): taking this one back would take that with it.
     if (!w || !name || get().revision > revision) return false
-    await api.post(`/api/canvas/${name}/restore`, { ws: w, revision: revision - 1 })
+    // `expected`: refused if the map moved on while the request was on its way (an artifact page's takes seconds).
+    const moved = await api.post(`/api/canvas/${name}/restore`, { ws: w, revision: revision - 1, expected: revision }).then(() => false, (e: Error) => {
+      if (e instanceof ApiError && e.status === 409) return true
+      throw e
+    })
+    if (moved) return false
     const p = pendingOf(w, name)
     setPending(w, name, { ...p, ids: withDecision(p.ids, decision, false) })
     return true

@@ -4,7 +4,7 @@
 import { mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 
-export const MOD_SHARED = ['canvas', 'protocol', 'side', 'mapStore', 'artifactDb', 'dbMapStore', 'mapFiles', 'codeSource', 'posixPath', 'canvasRun', 'gitToolEnv', 'mailbox', 'prompt', 'diff', 'codeSnapshot'] as const
+export const MOD_SHARED = ['canvas', 'protocol', 'side', 'mapStore', 'artifactDb', 'dbMapStore', 'mapFiles', 'codeSource', 'posixPath', 'canvasRun', 'gitToolEnv', 'mailbox', 'prompt', 'diff', 'codeSnapshot', 'mapOps'] as const
 
 /** The copy of one shared module: imports lose their .ts ending, which the mod's compiler settings refuse. */
 export function modShared(name: (typeof MOD_SHARED)[number]): string {

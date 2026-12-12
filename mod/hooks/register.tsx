@@ -6,6 +6,7 @@ import { TOOLS } from './tools'
 import { artifactMailbox, artifactStore } from './artifactStore'
 import { startPage } from './page'
 import { snapshotGit, uploadCode, type Uploader } from './snapshots'
+import { applyOp } from './shared/mapOps'
 import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
@@ -415,11 +416,18 @@ async function handleMail($: EngineInterface, box: Mailbox, seen: DbDoc<Mail>, a
   // the person's words if no one ever takes it.
   const d = seen.data.comment && !seen.data.origin ? await fileOnSight($, box, seen) : seen
   if (!d) return
-  if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: d.data.state === 'queued' ? '2분 동안 이 메일을 맡은 터미널이 없었어' : '곁질문에 2분 안에 답하지 못했어' })
+  if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: expiredWhy(d.data) })
+  // A map change is made now, in the order sent, whatever the terminal is doing.
+  else if (action === 'apply') { if (st.mail && d.data.op && (await box.take(d))) await applyOp(storeOf($, st.mail.slug), box, d.id, d.data.op, st.session) }
   else if (action === 'answer') { if (await box.take(d)) void answerMail($, box, d.id, d.data.text) }
   else if (action === 'run') { if (await box.take(d)) await runMail($, box, d) }
   else if (action === 'vouch') await box.vouch(d)
   else if (action === 'resume') st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
+}
+
+function expiredWhy(m: Mail): string {
+  if (m.kind === 'op') return m.state === 'queued' ? '20초 안에 이 변경을 맡은 터미널이 없었어' : '터미널이 이 변경을 끝내지 못했어'
+  return m.state === 'queued' ? '2분 동안 이 메일을 맡은 터미널이 없었어' : '곁질문에 2분 안에 답하지 못했어'
 }
 
 /** The comment filed on its thread, and the mail with that thread as its origin; undefined when it is not to be handled now. */
@@ -466,7 +474,7 @@ function shareCode($: EngineInterface) {
 
 /** This terminal in the artifact's terminals list: when what it shows changed, and every BEAT_MS as a heartbeat. */
 async function beat(db: Db) {
-  const doc = { label: st.label, cwd: st.cwd, ...(st.pin === undefined ? {} : { pin: st.pin }), isWorking: st.isTurnRunning, owner: st.mail?.box.me ?? '' }
+  const doc = { label: st.label, cwd: st.cwd, ...(st.pin === undefined ? {} : { pin: st.pin }), isWorking: st.isTurnRunning, owner: st.mail?.box.me ?? '', ops: true }
   const sent = JSON.stringify(doc)
   const now = Date.now()
   if (sent === st.beat.sent && now - st.beat.at < BEAT_MS) return

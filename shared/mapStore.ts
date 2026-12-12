@@ -33,7 +33,7 @@ export interface MapStore {
   addThreadItem(name: string, item: ThreadItemInput): Promise<CanvasThread>
 }
 
-export type MapStoreErrorCode = 'bad_name' | 'not_found' | 'exists' | 'conflict' | 'too_large'
+export type MapStoreErrorCode = 'bad_name' | 'not_found' | 'exists' | 'conflict' | 'too_large' | 'invalid'
 
 /** `message` is for the person or the agent, in the app's words. */
 export class MapStoreError extends Error {
