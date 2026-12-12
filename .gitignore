@@ -1,3 +1,5 @@
 node_modules/
 dist/
 *.log
+# The page the mod publishes: npm run build && npm run mod:web. Not committed yet (17 MB a build).
+mod/web/

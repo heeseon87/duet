@@ -4,6 +4,7 @@ import { argsOf, artifactFor, duetHomeOf, followsSpawn, heardPin, heldEnds, held
 import type { ArtifactTarget, Held, Link, Maps, MapSummary, Waiting } from './duet'
 import { TOOLS } from './tools'
 import { artifactStore } from './artifactStore'
+import { startPage } from './page'
 import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
@@ -33,6 +34,8 @@ const st = {
   server: undefined as { base: string; token: string } | undefined,
   workspace: undefined as string | undefined,
   isOn: false,
+  /** The repository's Duet artifact was looked for (and made, and its page uploaded) in this session. */
+  hasPage: false,
   hasTerminal: false,
   hasTools: false,
   isRegistered: false,
@@ -224,6 +227,30 @@ async function turnOn($: EngineInterface) {
   }
   st.timer?.cancel()
   st.timer = $.clock.every(1_000, () => void pump($))
+  if (!st.hasPage) {
+    st.hasPage = true
+    await openPage($)
+  }
+}
+
+/** A dim line in the transcript for the person; the model does not read it. */
+async function notice($: EngineInterface, text: string) {
+  $.ui.log(text)
+}
+
+/** The repository's Duet artifact: waited for when it is made (the map tools need it bound), its upload not. */
+async function openPage($: EngineInterface) {
+  try {
+    const page = await startPage($, st.cwd, st.duetHome)
+    if (page.kind === 'skipped') return
+    if (page.isNew) await notice($, 'Duet 아티팩트를 만들고 이 저장소를 묶었어. 지도는 이제 이 아티팩트에 남아. 화면은 1~2분 동안 올리는 중이야.')
+    page.upload?.then(
+      url => { if (url) void notice($, `Duet 화면을 올렸어: ${url}`) },
+      (e: unknown) => void notice($, `Duet 화면을 올리지 못했어: ${e instanceof Error ? e.message : String(e)}`),
+    )
+  } catch (e) {
+    await notice($, `Duet 아티팩트를 만들지 못했어. 지도는 지금처럼 Duet 서버로 가: ${e instanceof Error ? e.message : String(e)}`)
+  }
 }
 
 /** `/duet off` lets go: Duet forgets the terminal, the poll stops and the status line clears. The tools stay, and refuse. */

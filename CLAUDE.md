@@ -13,6 +13,7 @@ npx vitest run tests/mod.test.ts -t "<이름>" # 파일 하나, 케이스 하나
 npm run build                              # web → dist/web
 npm run mod:tools                          # canvasTools.ts → mod/hooks/tools.ts 다시 쓰기
 npm run mod:shared                         # shared/의 지도 모델·저장소 → mod/hooks/shared/ 사본 다시 쓰기
+npm run build && npm run mod:web           # mod가 /duet 때 아티팩트로 올리는 화면(mod/web, git에 없음)
 DUET_HOME=/tmp/duet-dev npx tsx watch server/main.ts --port 7981   # 개발 서버
 ```
 
