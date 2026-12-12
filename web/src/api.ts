@@ -1,4 +1,5 @@
 import type { ServerEvent } from '../../shared/protocol.ts'
+import { dbCall, IN_ARTIFACT, startDbEvents } from './dbBackend.ts'
 
 export class ApiError extends Error {
   constructor(readonly status: number, message: string) {
@@ -7,6 +8,15 @@ export class ApiError extends Error {
 }
 
 async function call<T>(method: string, path: string, body?: unknown): Promise<T> {
+  // In a claude.ai artifact there is no server: the artifact's db answers the paths it can, as the server would.
+  if (IN_ARTIFACT) {
+    try {
+      return await dbCall(method, path, body) as T
+    } catch (e) {
+      const err = e as { status?: number; message?: string }
+      throw new ApiError(err.status ?? 500, err.message ?? String(e))
+    }
+  }
   const res = await fetch(path, {
     method,
     headers: body === undefined ? undefined : { 'content-type': 'application/json' },
@@ -49,6 +59,15 @@ export function setReconnectHandler(fn: () => void) {
 export const connection = { online: false, stale: false, listeners: new Set<(online: boolean) => void>() }
 
 function connect() {
+  if (IN_ARTIFACT) {
+    // Stands in for the event stream: db watches send the same events.
+    source = {} as EventSource
+    startDbEvents(ev => { for (const l of listeners) l(ev) }, online => {
+      connection.online = online
+      connection.listeners.forEach(l => l(online))
+    })
+    return
+  }
   source = new EventSource('/api/events')
   source.onmessage = e => {
     const ev = JSON.parse(e.data) as ServerEvent

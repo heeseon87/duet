@@ -6,6 +6,7 @@ import { sendingTo } from '../terminalTarget.ts'
 import { reanchor } from './anchor.ts'
 import { filesUnder, labelOf, type CanvasMap } from '../../../shared/canvas.ts'
 import { useCanvas } from '../canvas/store.ts'
+import { IN_ARTIFACT } from '../dbBackend.ts'
 
 export type ViewMode = 'unified' | 'split'
 export type Draft = { path: string; side: 'old' | 'new'; start: number; end: number; excerpt: string; editing?: string }
@@ -383,4 +384,5 @@ function followMap() {
   if (cur?.map === b?.map && cur?.title === b?.title && cur?.code === b?.code) return
   void useReview.getState().bind(b)
 }
-useCanvas.subscribe((s, p) => { if (s.mapName !== p.mapName || s.code !== p.code || s.map?.title !== p.map?.title) followMap() })
+// An artifact page has no review yet: its maps' code is not followed.
+useCanvas.subscribe((s, p) => { if (!IN_ARTIFACT && (s.mapName !== p.mapName || s.code !== p.code || s.map?.title !== p.map?.title)) followMap() })

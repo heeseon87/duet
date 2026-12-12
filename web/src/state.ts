@@ -1,8 +1,9 @@
 import { create } from 'zustand'
 import type { ContextItem, ServerEvent, TerminalInfo, Workspace } from '../../shared/protocol.ts'
-import { api, q, setReconnectHandler, subscribe } from './api.ts'
+import { api, ApiError, q, setReconnectHandler, subscribe } from './api.ts'
 import { sendingTo, targetTerminal } from './terminalTarget.ts'
 import { PALETTES, setPalette } from './lib/highlight.ts'
+import { IN_ARTIFACT } from './dbBackend.ts'
 
 export type Tab = 'canvas' | 'review'
 
@@ -43,14 +44,19 @@ let toastSeq = 0
 
 export const useApp = create<AppState>((set, get) => ({
   workspaces: [],
-  tab: (store.get('tab') as Tab) || 'review',
+  // An artifact page has no review yet: it opens on the maps.
+  tab: IN_ARTIFACT ? 'canvas' : (store.get('tab') as Tab) || 'review',
   // A palette remembered from before it was dropped (a dark-only one) falls back to the first.
   codePalette: PALETTES.find(p => p.id === store.get('codePalette'))?.id ?? PALETTES[0].id,
   paletteOpen: false,
   toasts: [],
   terminals: [],
 
-  setTab: tab => { store.set('tab', tab); set({ tab }) },
+  setTab: tab => {
+    if (IN_ARTIFACT && tab === 'review') return
+    store.set('tab', tab)
+    set({ tab })
+  },
   setCodePalette: id => { store.set('codePalette', id); setPalette(id); set({ codePalette: id }) },
   toast: (text, kind) => {
     const id = ++toastSeq
@@ -61,10 +67,12 @@ export const useApp = create<AppState>((set, get) => ({
   openWorkspace: async path => {
     const ws = await api.post<Workspace>('/api/workspaces', { path })
     const workspaces = await api.get<Workspace[]>('/api/workspaces')
-    store.set('workspace', ws.path)
-    const url = new URL(location.href)
-    url.searchParams.set('ws', ws.path)
-    history.replaceState(null, '', url)
+    if (!IN_ARTIFACT) {
+      store.set('workspace', ws.path)
+      const url = new URL(location.href)
+      url.searchParams.set('ws', ws.path)
+      history.replaceState(null, '', url)
+    }
     const terminals = await api.get<TerminalInfo[]>(`/api/terminals${q({ ws: ws.path })}`)
     set({ workspace: ws, workspaces, terminals, currentTerminal: undefined })
     const terminal = store.get(`terminal:${ws.path}`)
@@ -105,3 +113,13 @@ setReconnectHandler(() => {
 export const local = store
 
 setPalette(useApp.getState().codePalette)
+
+// A feature the artifact page cannot do yet throws 501. Callers that catch already say so; for the rest, say it here.
+if (IN_ARTIFACT) {
+  window.addEventListener('unhandledrejection', e => {
+    if (e.reason instanceof ApiError && e.reason.status === 501) {
+      e.preventDefault()
+      useApp.getState().toast(e.reason.message, 'error')
+    }
+  })
+}

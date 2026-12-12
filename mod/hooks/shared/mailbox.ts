@@ -7,6 +7,7 @@
 // The terminals list, by contrast, is shared (`terminals/{session}`): it is what the page shows, never read back here.
 import { DbError, type Db, type DbDoc, type DbWhere } from './artifactDb'
 import type { MapStore } from './mapStore'
+import { commentPrompt } from './prompt'
 
 /**
  * queued: sent, no terminal took it. taken: a terminal took it (a prompt runs once the session is idle).
@@ -16,6 +17,12 @@ export type MailState = 'queued' | 'taken' | 'working' | 'done' | 'lost'
 
 /** The thread a prompt came from: its answer goes there, after the person's item that carries the mail's id. */
 export type MailOrigin = { map: string; threadId: string }
+
+/**
+ * A comment on a map, sent from the page: the page writes nothing under `maps` (its db has no versions to guard a
+ * write with), so the mod that takes the mail files the person's item on the thread, then reads the prompt from it.
+ */
+export type MailComment = { map: string; target: string; threadId?: string }
 
 /**
  * One mail. `to` is the terminal's session id. A prompt's `text` is the whole prompt, composed by the sender;
@@ -28,6 +35,8 @@ export type Mail = {
   state: MailState
   sentAt: number
   origin?: MailOrigin
+  /** A comment: `text` is the person's words, which the mod files on the thread before it runs the prompt. */
+  comment?: MailComment
   answer?: string
   /** Why an ask got no answer, or why a mail was lost. */
   reason?: string
@@ -42,7 +51,21 @@ export function newMailId(at = Date.now()): string {
 }
 
 /** What `terminals/{session}` shows of a terminal: written on a change, and as a heartbeat. */
-export type TerminalDoc = { label: string; cwd: string; pin?: string; isWorking: boolean; seenAt: number }
+export type TerminalDoc = { label: string; cwd: string; pin?: string; isWorking: boolean; seenAt: number; owner: string }
+
+/** A terminal is live while its heartbeat (every BEAT_MS) is this recent. */
+export const LIVE_MS = 75_000
+
+/**
+ * The terminals the page may send to: live, and run by the viewer (their mod reads only its runner's mailbox, so
+ * mail to another person's terminal would wait for nothing).
+ */
+export function liveTerminals(docs: { id: string; data: Partial<TerminalDoc> }[], me: string, now: number): (TerminalDoc & { id: string })[] {
+  return docs
+    .filter(d => d.data.owner === me && typeof d.data.seenAt === 'number' && now - d.data.seenAt < LIVE_MS)
+    .map(d => ({ ...(d.data as TerminalDoc), id: d.id }))
+    .sort((a, b) => a.label.localeCompare(b.label))
+}
 
 /**
  * A mail no live terminal has vouched for in this long is lost, not run: mail outlives its terminal, and `/resume`
@@ -108,10 +131,10 @@ export class Mailbox {
    * Sends one mail; resolves to its id. A prompt from a thread names its id first (`newMailId`), since the person's
    * thread item carries it as `messageId` and must be written before the mail.
    */
-  async post(m: { kind: Mail['kind']; to: string; text: string; origin?: MailOrigin; id?: string }): Promise<string> {
+  async post(m: { kind: Mail['kind']; to: string; text: string; origin?: MailOrigin; comment?: MailComment; id?: string }): Promise<string> {
     const at = this.now()
     const id = m.id ?? newMailId(at)
-    const mail: Mail = { kind: m.kind, to: m.to, text: m.text, state: 'queued', sentAt: at, ...(m.origin ? { origin: m.origin } : {}) }
+    const mail: Mail = { kind: m.kind, to: m.to, text: m.text, state: 'queued', sentAt: at, ...(m.origin ? { origin: m.origin } : {}), ...(m.comment ? { comment: m.comment } : {}) }
     await this.db.write([{ op: 'set', path: `${mailPath(this.me)}/${id}`, data: mail }])
     return id
   }
@@ -147,6 +170,17 @@ export class Mailbox {
   }
 
   /** Moves a mail on; a final mail stays as it is. Resolves to the mail as it was, or undefined when gone or final. */
+  /** Adds to a mail at the version read, keeping its state: the mail as it now is, or undefined when it changed since. */
+  async note(d: DbDoc<Mail>, data: Partial<Pick<Mail, 'origin'>>): Promise<DbDoc<Mail> | undefined> {
+    try {
+      const { versions } = await this.db.write([{ op: 'update', path: `${mailPath(this.me)}/${d.id}`, ifVersion: d.version, data }], keyOf('note', d.id))
+      return { ...d, version: versions[0] ?? d.version + 1, data: { ...d.data, ...data } }
+    } catch (e) {
+      if (isMismatch(e)) return undefined
+      throw e
+    }
+  }
+
   async mark(id: string, change: Partial<Omit<Mail, 'kind' | 'to' | 'text' | 'sentAt'>> & { state: MailState }): Promise<Mail | undefined> {
     const path = `${mailPath(this.me)}/${id}`
     for (let attempt = 0; attempt < 4; attempt++) {
@@ -192,6 +226,19 @@ export async function writeTerminal(db: Db, session: string, doc: TerminalDoc | 
     }
   }
   return undefined
+}
+
+/**
+ * A comment mail made ready to run: the person's item filed on its thread (a new thread when it names none), and the
+ * prompt the terminal reads. The thread becomes the mail's origin, where the answer goes. Filing again finds the item
+ * already there, so a mod that stopped between filing and noting the origin does not file it twice.
+ */
+export async function fileComment(store: MapStore, c: MailComment, mailId: string, text: string, terminal: string): Promise<{ prompt: string; origin: MailOrigin }> {
+  const filed = (await store.threads(c.map)).find(t => t.items.some(i => i.messageId === mailId))
+  const thread = filed ?? await store.addThreadItem(c.map, { threadId: c.threadId, target: c.target, who: 'person', text, terminal, messageId: mailId })
+  const head = await store.get(c.map)
+  const prompt = commentPrompt({ title: head.map.title, name: c.map, revision: head.revision, target: c.target, targetLabel: thread.targetLabel, threadId: thread.id, text })
+  return { prompt, origin: { map: c.map, threadId: thread.id } }
 }
 
 /**

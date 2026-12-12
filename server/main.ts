@@ -15,7 +15,7 @@ import { codeHere, gitInfo, grep, headAt, listFiles, log as gitLog, readAt, repo
 import { computeDiff } from './git/diff.ts'
 import { findRepos } from './fs/repos.ts'
 import { prList, prView } from './git/pr.ts'
-import { composePrompt } from './prompt.ts'
+import { commentPrompt, composePrompt } from '../shared/prompt.ts'
 import { CANVAS_TOOLS, runCanvasTool, type CanvasToolName } from './agent/canvasTools.ts'
 import { localMapStore, NODE_TOOL_ENV } from './agent/nodeToolEnv.ts'
 import { Terminals, workspaceFor } from './terminals.ts'
@@ -564,13 +564,9 @@ function commentOn(ws: string, name: string, to: TerminalInfo, c: { target: stri
   const cur = canvas.get(ws, name)
   const messageId = newId('m-')
   const thread = canvas.addThreadItem(ws, name, { threadId: c.threadId, target: c.target, who: 'person', text: c.text, terminal: to.id, messageId })
-  const where = c.target ? `"${thread.targetLabel}" (${c.target})` : '지도 전체'
-  const sent = deliver(
-    to,
-    `[캔버스 코멘트] 지도 "${cur.map.title}" (${name}, rev ${cur.revision})의 ${where}에 대해:\n\n${c.prompt ?? c.text}\n\n(thread ${thread.id}: 답은 채팅으로 하고, 설계가 바뀌면 canvas_update로 지도도 고쳐 줘.)`,
-    [{ kind: 'canvas', map: name, target: c.target, label: thread.targetLabel }],
-    messageId,
-  )
+  const prompt = commentPrompt({ title: cur.map.title, name, revision: cur.revision, target: c.target, targetLabel: thread.targetLabel, threadId: thread.id, text: c.prompt ?? c.text })
+  terminals.send(to.id, prompt, messageId)
+  const sent = { terminalId: to.id }
   return { thread, ...sent, messageId }
 }
 route('POST', '/api/canvas/:name/comment', async ({ req, params }) => {

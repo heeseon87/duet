@@ -6,6 +6,7 @@ import {
 import { ARROW_TERMS, arrowsOf, describeDiff, diffMaps, exportMermaid, filesUnder, labelOf, relationKey, type ArrowKind, type CanvasMap } from '../../../shared/canvas.ts'
 import { codeMarks, refBase } from '../../../shared/mapFiles.ts'
 import { api } from '../api.ts'
+import { IN_ARTIFACT } from '../dbBackend.ts'
 import { local, useApp } from '../state.ts'
 import { Popover, isTypingTarget, relTime, shortcutKey } from '../lib/ui.tsx'
 import { MermaidStage, type StageHandle } from './MermaidStage.tsx'
@@ -461,7 +462,7 @@ export function CanvasView() {
               )
             })()}
             <ExportMenu map={shownMap} stage={stage} name={s.name ?? 'map'} />
-            {s.name && <button className="iconbtn" title="지도 지우기" onClick={async () => { if (await confirmDialog({ title: '이 지도를 지울까?', body: '지도와 기록, 코멘트가 ~/.duet/trash로 옮겨져.', ok: '지우기', danger: true })) void s.remove(s.name!) }}><Trash2 size={14} /></button>}
+            {s.name && !IN_ARTIFACT && <button className="iconbtn" title="지도 지우기" onClick={async () => { if (await confirmDialog({ title: '이 지도를 지울까?', body: '지도와 기록, 코멘트가 ~/.duet/trash로 옮겨져.', ok: '지우기', danger: true })) void s.remove(s.name!) }}><Trash2 size={14} /></button>}
           </div>
         </div>
       </div>

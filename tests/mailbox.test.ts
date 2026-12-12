@@ -105,7 +105,7 @@ describe('the mailbox', () => {
 describe('the terminals list', () => {
   it('writes a terminal, again after another write moved it, and deletes it', async () => {
     const db = new MemDb()
-    const info = { label: 'duet · ab12', cwd: '/r', isWorking: false, seenAt: 1 }
+    const info = { label: 'duet · ab12', cwd: '/r', isWorking: false, seenAt: 1, owner: 'u_me' }
     const v1 = await writeTerminal(db, 'T1', info)
     const v2 = await writeTerminal(db, 'T1', { ...info, seenAt: 2 }, v1)
     expect(v2).toBe(2)
@@ -128,5 +128,38 @@ describe('a prompt answer on its thread', () => {
     expect(items[1]!.text.length).toBe(1501)
     expect(await replyOnThread(store, { map: 'orders', threadId: t.id }, 'm1', 'again', 'T1')).toBe(false)
     expect(await replyOnThread(store, { map: 'orders', threadId: 'nope' }, 'm1', 'x', 'T1')).toBe(false)
+  })
+})
+
+describe('the terminals a page may send to', () => {
+  it('are the live ones its viewer runs', async () => {
+    const { liveTerminals, LIVE_MS } = await import('../shared/mailbox.ts')
+    const doc = (id: string, owner: string, seenAt: number) => ({ id, data: { label: id, cwd: '/r', isWorking: false, seenAt, owner } })
+    const docs = [doc('b', 'u_me', 100_000), doc('a', 'u_me', 100_000), doc('mate', 'u_mate', 100_000), doc('dead', 'u_me', 100_000 - LIVE_MS - 1), { id: 'old', data: { label: 'old', seenAt: 100_000 } }]
+    expect(liveTerminals(docs, 'u_me', 100_000).map(t => t.id)).toEqual(['a', 'b'])
+  })
+})
+
+describe('a comment sent as mail', () => {
+  it('is filed on a new thread with the mail id, and runs as the comment prompt', async () => {
+    const { fileComment } = await import('../shared/mailbox.ts')
+    const store = new DbMapStore(new MemDb(), async () => {})
+    await store.createDrawn('orders', { diagram: 'class', title: '주문', by: 'agent', patch: { elements: [{ id: 'Order', kind: 'class', label: 'Order' }] }, terminal: 'T1' })
+    const filed = await fileComment(store, { map: 'orders', target: 'Order' }, 'm-1', '재시도 넣어 줘', 'T1')
+    const [t] = await store.threads('orders')
+    expect(t!.items).toMatchObject([{ who: 'person', text: '재시도 넣어 줘', messageId: 'm-1', terminal: 'T1' }])
+    expect(filed.origin).toEqual({ map: 'orders', threadId: t!.id })
+    expect(filed.prompt).toContain(`thread ${t!.id}`)
+    expect(filed.prompt).toContain('지도 "주문" (orders, rev 1)의 "Order" (Order)에 대해')
+  })
+
+  it('is filed once, however often the mod sees it', async () => {
+    const { fileComment } = await import('../shared/mailbox.ts')
+    const store = new DbMapStore(new MemDb(), async () => {})
+    await store.createDrawn('orders', { diagram: 'class', title: '주문', by: 'agent', patch: { elements: [{ id: 'Order', kind: 'class', label: 'Order' }] }, terminal: 'T1' })
+    const first = await fileComment(store, { map: 'orders', target: '' }, 'm-1', '어때?', 'T1')
+    const again = await fileComment(store, { map: 'orders', target: '' }, 'm-1', '어때?', 'T1')
+    expect(again).toEqual(first)
+    expect((await store.threads('orders')).flatMap(t => t.items)).toHaveLength(1)
   })
 })

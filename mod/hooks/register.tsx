@@ -9,7 +9,7 @@ import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
 import { DbError, type Db, type DbDoc } from './shared/artifactDb'
-import { actionOf, BEAT_MS, pollEvery, replyOnThread, SLOW_MS, writeTerminal, type Mail, type Mailbox } from './shared/mailbox'
+import { actionOf, BEAT_MS, fileComment, pollEvery, replyOnThread, SLOW_MS, writeTerminal, type Mail, type Mailbox } from './shared/mailbox'
 
 /** How long the server holds a poll open: under the 30 s one `$.http.fetch` may take. */
 const WAIT_MS = 20_000
@@ -403,18 +403,46 @@ async function pumpMail($: EngineInterface, target: ArtifactTarget) {
 const limited = (e: unknown) => e instanceof DbError && e.code === 'resource_exhausted'
 
 /** One mail of this terminal's inbox: let go when too old, answered when an ask, run when a prompt finds it free. */
-async function handleMail($: EngineInterface, box: Mailbox, d: DbDoc<Mail>) {
+async function handleMail($: EngineInterface, box: Mailbox, seen: DbDoc<Mail>) {
+  // A comment goes on its thread at first sight, so the page shows it waiting while this terminal is busy, and keeps
+  // the person's words if no one ever takes it.
+  const d = seen.data.comment && !seen.data.origin ? await fileOnSight($, box, seen) : seen
+  if (!d) return
   const action = actionOf(d, Date.now(), st.held !== undefined)
   if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: d.data.state === 'queued' ? '2분 동안 이 메일을 맡은 터미널이 없었어' : '곁질문에 2분 안에 답하지 못했어' })
   else if (action === 'answer') { if (await box.take(d)) void answerMail($, box, d.id, d.data.text) }
-  else if (action === 'run') { if (await box.take(d)) take($, { id: d.id, text: d.data.text, state: 'delivered' }) }
+  else if (action === 'run') { if (await box.take(d)) await runMail($, box, d) }
   else if (action === 'vouch') await box.vouch(d)
   else if (action === 'resume' && !st.released.has(d.id)) st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
 }
 
+/** The comment filed on its thread, and the mail with that thread as its origin; undefined when it is not to be handled now. */
+async function fileOnSight($: EngineInterface, box: Mailbox, d: DbDoc<Mail>): Promise<DbDoc<Mail> | undefined> {
+  if (!st.mail || !d.data.comment) return d
+  try {
+    const { origin } = await fileComment(storeOf($, st.mail.slug), d.data.comment, d.id, d.data.text, st.session)
+    return await box.note(d, { origin })
+  } catch (e) {
+    await box.mark(d.id, { state: 'lost', reason: `코멘트를 지도에 남기지 못했어: ${e instanceof Error ? e.message : String(e)}` }).catch(() => undefined)
+    return undefined
+  }
+}
+
+/** A prompt taken from the mailbox goes in; a comment, already on its thread, goes in as the comment prompt. */
+async function runMail($: EngineInterface, box: Mailbox, d: DbDoc<Mail>) {
+  const c = d.data.comment
+  if (!c || !st.mail) { take($, { id: d.id, text: d.data.text, state: 'delivered' }); return }
+  try {
+    const { prompt } = await fileComment(storeOf($, st.mail.slug), c, d.id, d.data.text, st.session)
+    take($, { id: d.id, text: prompt, state: 'delivered' })
+  } catch (e) {
+    await box.mark(d.id, { state: 'lost', reason: `코멘트를 지도에 남기지 못했어: ${e instanceof Error ? e.message : String(e)}` }).catch(() => undefined)
+  }
+}
+
 /** This terminal in the artifact's terminals list: when what it shows changed, and every BEAT_MS as a heartbeat. */
 async function beat(db: Db) {
-  const doc = { label: st.label, cwd: st.cwd, ...(st.pin === undefined ? {} : { pin: st.pin }), isWorking: st.isTurnRunning }
+  const doc = { label: st.label, cwd: st.cwd, ...(st.pin === undefined ? {} : { pin: st.pin }), isWorking: st.isTurnRunning, owner: st.mail?.box.me ?? '' }
   const sent = JSON.stringify(doc)
   const now = Date.now()
   if (sent === st.beat.sent && now - st.beat.at < BEAT_MS) return
