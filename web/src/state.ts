@@ -44,7 +44,7 @@ let toastSeq = 0
 
 export const useApp = create<AppState>((set, get) => ({
   workspaces: [],
-  // An artifact page has no review yet: it opens on the maps.
+  // An artifact page opens on the maps: its review shows a map's code, as its terminal last uploaded it.
   tab: IN_ARTIFACT ? 'canvas' : (store.get('tab') as Tab) || 'review',
   // A palette remembered from before it was dropped (a dark-only one) falls back to the first.
   codePalette: PALETTES.find(p => p.id === store.get('codePalette'))?.id ?? PALETTES[0].id,
@@ -53,7 +53,6 @@ export const useApp = create<AppState>((set, get) => ({
   terminals: [],
 
   setTab: tab => {
-    if (IN_ARTIFACT && tab === 'review') return
     store.set('tab', tab)
     set({ tab })
   },

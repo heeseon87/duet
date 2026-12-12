@@ -12,16 +12,16 @@ import { widestCols } from './diffModel.ts'
 export function FileView({ path, gitRef, line }: { path: string; gitRef: string; line?: number }) {
   const { root, comments, draft, setDraft } = useReview()
   const [text, setText] = useState<string | null>(null)
-  const [missing, setMissing] = useState(false)
+  const [missing, setMissing] = useState<false | { note?: string }>(false)
   const [preview, setPreview] = useState(/\.(md|mdx)$/i.test(path))
   const box = useRef<HTMLDivElement>(null)
   useEffect(() => {
     if (!root) return
     setText(null)
     setMissing(false)
-    void api.get<{ exists: boolean; text: string }>(`/api/git/file${q({ ws: root, ref: gitRef, path })}`).then(r => {
+    void api.get<{ exists: boolean; text: string; note?: string }>(`/api/git/file${q({ ws: root, ref: gitRef, path })}`).then(r => {
       setText(r.text)
-      setMissing(!r.exists)
+      setMissing(!r.exists && { note: r.note })
     })
   }, [root, gitRef, path])
   const lines = useMemo(() => (text ?? '').replace(/\n$/, '').split('\n'), [text])
@@ -39,7 +39,7 @@ export function FileView({ path, gitRef, line }: { path: string; gitRef: string;
   const mine = comments.filter(c => c.path === path && c.side === 'new')
   const isMd = /\.(md|mdx)$/i.test(path)
   if (text === null) return <div className="empty"><Loader2 className="spin" size={18} /></div>
-  if (missing) return <div className="empty"><h3>{path}</h3><p>이 시점({gitRef === 'WORKTREE' ? 'Working tree' : gitRef.slice(0, 7)})에는 이 파일이 없어.</p></div>
+  if (missing) return <div className="empty"><h3>{path}</h3><p>{missing.note ?? `이 시점(${gitRef === 'WORKTREE' ? 'Working tree' : gitRef.slice(0, 7)})에는 이 파일이 없어.`}</p></div>
   return (
     <section className="file-diff" ref={box}>
       <header className="file-head">

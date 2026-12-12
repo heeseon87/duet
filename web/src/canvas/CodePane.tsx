@@ -459,18 +459,18 @@ function useWheelZoom(pane: React.RefObject<HTMLElement | null>, settings: Setti
 /** A file's text, fetched for its source; a quick run of picks keeps only the answer for the file shown now. */
 function useFileText(source?: Source) {
   const key = source ? `${source.root}\0${source.ref}\0${source.path}` : ''
-  const [file, setFile] = useState<{ key: string; text?: string; missing?: boolean }>()
+  const [file, setFile] = useState<{ key: string; text?: string; missing?: boolean; note?: string }>()
   useEffect(() => {
     if (!source) return
     let live = true
     setFile({ key })
-    api.get<{ exists: boolean; text: string }>(`/api/git/file${q({ ws: source.root, ref: source.ref, path: source.path })}`)
-      .then(r => { if (live) setFile({ key, text: r.text, missing: !r.exists }) })
+    api.get<{ exists: boolean; text: string; note?: string }>(`/api/git/file${q({ ws: source.root, ref: source.ref, path: source.path })}`)
+      .then(r => { if (live) setFile({ key, text: r.text, missing: !r.exists, note: r.note }) })
       .catch(() => { if (live) setFile({ key, missing: true }) })
     return () => { live = false }
   }, [key]) // eslint-disable-line react-hooks/exhaustive-deps
   const mine = file?.key === key
-  return { key, text: mine ? file.text : undefined, missing: Boolean(mine && file.missing), loading: !mine || (file.text === undefined && !file.missing) }
+  return { key, text: mine ? file.text : undefined, missing: Boolean(mine && file.missing), note: mine ? file.note : undefined, loading: !mine || (file.text === undefined && !file.missing) }
 }
 
 /** A tab per file of a part, in the row's leftover width: a wheel scrolls them sideways, and the chosen one stays in view. */
@@ -513,7 +513,7 @@ function CodeDoc({ map, file: { refs, ref, source }, seek, label, nonce, at, lea
   rowClass?: string; fit?: boolean; style?: React.CSSProperties; onTab?: (ref: string) => void; onPeek: (target?: string) => void; onChoose: (c: Choice) => void
 }) {
   const { base } = useReadContext()
-  const { key, text, missing, loading } = useFileText(source)
+  const { key, text, missing, note, loading } = useFileText(source)
   const lines = useMemo(() => (text ?? '').replace(/\n$/, '').split('\n'), [text])
   const tokens = useTokens(text ?? '', source?.path)
   const seekKey = JSON.stringify(seek)
@@ -641,7 +641,7 @@ function CodeDoc({ map, file: { refs, ref, source }, seek, label, nonce, at, lea
             )}
             <div className={`code-pane-body quiet-scroll railed${varsPainted ? ' vars-on' : ''}`} ref={body}>
               {loading ? <div className="code-pane-empty"><Loader2 className="spin" size={16} /></div>
-                : missing ? <div className="code-pane-empty muted">{source.ref === 'WORKTREE' ? '작업 트리' : source.ref.slice(0, 7)}에 이 파일이 없어. 아직 구현 전일 수 있어.</div>
+                : missing ? <div className="code-pane-empty muted">{note ?? <>{source.ref === 'WORKTREE' ? '작업 트리' : source.ref.slice(0, 7)}에 이 파일이 없어. 아직 구현 전일 수 있어.</>}</div>
                 : (
                   <table className="diff unified hl" style={{ width: `max(100%, calc(${widestCols(lines)}ch + 90px))` }}>
                     <colgroup><col className="c-no" /><col /></colgroup>

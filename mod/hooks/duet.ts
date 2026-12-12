@@ -255,7 +255,7 @@ export function withArtifact(table: unknown, folder: string, slug: string): Reco
  * `user` gives the mod and the page the id of the person's private mailbox (`data/users/{id}`).
  */
 export const PAGE_CAPABILITIES = {
-  db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }, { path: 'terminals', read: 'view', write: 'owner' }] },
+  db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }, { path: 'terminals', read: 'view', write: 'owner' }, { path: 'code', read: 'view', write: 'owner' }] },
   user: {},
 }
 

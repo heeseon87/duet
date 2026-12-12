@@ -12,7 +12,10 @@ import { DbMapStore, revPath } from '../../shared/dbMapStore.ts'
 import { MapStoreError } from '../../shared/mapStore.ts'
 import { liveTerminals, Mailbox, mailPath, PRESENCE_MS, type Mail, type TerminalDoc } from '../../shared/mailbox.ts'
 import { composePrompt } from '../../shared/prompt.ts'
-import type { CanvasThread, ContextItem, ServerEvent, TerminalInfo, Workspace } from '../../shared/protocol.ts'
+import type { CanvasThread, ContextItem, DiffSource, GitInfo, ReviewComment, ServerEvent, TerminalInfo, Workspace } from '../../shared/protocol.ts'
+import { hashOf, readBody, snapshotDiff, snapshotText, type CodeBody, type CodeHead } from '../../shared/codeSnapshot.ts'
+import { reviewPrompt, sourceKey } from '../../shared/review.ts'
+import { create } from 'zustand'
 
 // The page db's surface this file uses (the runtime's own types are not published as a package).
 type Snap = { id: string; exists: boolean; data(): Record<string, unknown> | undefined; metadata: { fromCache: boolean } }
@@ -43,7 +46,22 @@ export const IN_ARTIFACT = typeof window !== 'undefined' && typeof window.claude
 
 /** The one workspace an artifact page shows: the repository its artifact belongs to. */
 export const ARTIFACT_WS = 'artifact'
-const WORKSPACE: Workspace = { path: ARTIFACT_WS, name: '이 저장소', lastOpened: 0 }
+/** The page's workspace: the folder the terminals bound, as their code uploads say, so the maps' relative files resolve as they do there. */
+const workspaceOf = (heads: Record<string, CodeHead>): Workspace => {
+  const path = Object.values(heads).sort((a, b) => b.at - a.at)[0]?.workspace ?? ARTIFACT_WS
+  return { path, name: path === ARTIFACT_WS ? '이 저장소' : path.split('/').pop()!, lastOpened: 0 }
+}
+
+/** Fixed at the first ask, so the events and the terminals list name the workspace the page opened. */
+let pageWs: Workspace | undefined
+const wsNow = () => pageWs?.path ?? ARTIFACT_WS
+const pageWorkspace = async (c: Ctx) => (pageWs ??= workspaceOf(await codeHeads(c)))
+
+/**
+ * The maps' code as the terminals last uploaded it (by map), and whether one of the viewer's terminals is live: the
+ * review's head says which snapshot it shows, and that no terminal will make a newer one.
+ */
+export const useSnapshots = create<{ heads: Record<string, CodeHead>; isLive: boolean }>(() => ({ heads: {}, isLive: false }))
 
 /** What a refused path throws: `api.ts` gives it to the screen that asked, as a server error would be. */
 export class NotHere extends Error {
@@ -91,6 +109,95 @@ export function pageDbPort(db: PageDb, me: string): Db {
 }
 
 type Ctx = { db: PageDb; me: string; store: DbMapStore; box: Mailbox; port: Db }
+
+// ---------------------------------------------------------------- the maps' code
+
+/** The heads, read once if the watch has not answered yet. */
+let headsRead: Promise<void> | undefined
+let isWatchingCode = false
+function codeHeads(c: Ctx): Promise<Record<string, CodeHead>> {
+  if (isWatchingCode) return Promise.resolve(useSnapshots.getState().heads)
+  headsRead ??= c.port.query<CodeHead>('code').then(docs => {
+    if (!isWatchingCode) useSnapshots.setState({ heads: Object.fromEntries(docs.map(d => [d.id, d.data])) })
+  }, e => { headsRead = undefined; throw e })
+  return headsRead.then(() => useSnapshots.getState().heads)
+}
+
+/** The snapshots of a repository, newest first; of one source when it is given. */
+async function snapshotsOf(c: Ctx, root: string, source?: DiffSource): Promise<[string, CodeHead][]> {
+  const key = source && sourceKey(source)
+  return Object.entries(await codeHeads(c)).filter(([, h]) => h.root === root && (!key || sourceKey(h.source) === key)).sort((a, b) => b[1].at - a[1].at)
+}
+
+/** Bodies by the chunks that hold them: a body never changes under its `gen`. */
+const bodies = new Map<string, Promise<CodeBody>>()
+function bodyOf(c: Ctx, map: string, head: CodeHead): Promise<CodeBody> {
+  const key = `${map}:${head.gen}`
+  let b = bodies.get(key)
+  if (!b) {
+    bodies.set(key, b = readBody(c.port, map, head))
+    b.catch(() => bodies.delete(key))
+  }
+  return b
+}
+
+/** The viewer's review comments on one source of one repository, kept in their own data. */
+const reviewPath = (me: string, root: string, source: DiffSource) => `data/users/${me}/lists/reviews/${hashOf(`${root}\0${sourceKey(source)}`)}`
+type ReviewDoc = { root: string; key: string; comments: ReviewComment[] }
+
+async function readComments(c: Ctx, root: string, source: DiffSource): Promise<ReviewComment[]> {
+  return (await c.port.get<ReviewDoc>(reviewPath(c.me, root, source)))?.data.comments ?? []
+}
+
+async function writeComments(c: Ctx, root: string, source: DiffSource, comments: ReviewComment[]) {
+  await c.port.write([{ op: 'set', path: reviewPath(c.me, root, source), data: { root, key: sourceKey(source), comments } }])
+}
+
+/** The review's and code pane's paths, by their exact name: they carry what they ask about in the query or the body. */
+async function reviewCall(c: Ctx, route: string, url: URL, b: Record<string, unknown>): Promise<{ value: unknown } | undefined> {
+  const ws = url.searchParams.get('ws') ?? (typeof b.ws === 'string' ? b.ws : '')
+  const source = b.source as DiffSource | undefined
+  switch (route) {
+    case 'GET /git/info': {
+      const [, h] = (await snapshotsOf(c, ws))[0] ?? []
+      const info: GitInfo = { root: ws, ...(h?.branch ? { branch: h.branch } : {}), branches: [], worktrees: [], dirtyCount: 0 }
+      return { value: info }
+    }
+    case 'GET /review/repos': return { value: [] }
+    case 'POST /review/diff': {
+      const [found] = await snapshotsOf(c, ws, source)
+      if (!found) throw httpError(404, '이 코드의 스냅샷이 아직 없어. 아티팩트 화면의 리뷰는 코드에 묶인 지도의 코드를, 그 터미널이 턴을 마칠 때 올린 스냅샷으로 보여 줘.')
+      return { value: snapshotDiff(found[1], await bodyOf(c, found[0], found[1]), typeof b.path === 'string' ? b.path : undefined) }
+    }
+    case 'GET /git/file': {
+      const ref = url.searchParams.get('ref') ?? 'WORKTREE', path = url.searchParams.get('path') ?? ''
+      for (const [map, h] of await snapshotsOf(c, ws)) {
+        const text = snapshotText(h, await bodyOf(c, map, h), ref, path)
+        if (text !== undefined) return { value: { exists: true, text } }
+      }
+      // Not uploaded is not the same as not there: the snapshot holds only the diff's files and the maps' own.
+      return { value: { exists: false, text: '', note: '이 파일은 터미널이 올린 스냅샷에 없어. 바뀐 파일과 지도 상자의 파일만 올라와.' } }
+    }
+    case 'POST /review/comments/get': return { value: source ? await readComments(c, ws, source) : [] }
+    case 'POST /review/comments/put': {
+      if (source) await writeComments(c, ws, source, (b.comments as ReviewComment[] | undefined) ?? [])
+      return { value: { ok: true } }
+    }
+    case 'POST /review/send': {
+      if (!source) throw httpError(400, '보낼 코멘트가 없어')
+      const all = await readComments(c, ws, source)
+      const ids = (b.ids as string[] | undefined) ?? []
+      const chosen = all.filter(x => ids.includes(x.id))
+      if (!chosen.length) throw httpError(400, '보낼 코멘트가 없어')
+      const to = targetOf(c.me, b.terminalId)
+      const context: ContextItem[] = chosen.map(x => ({ kind: 'review', path: x.path, lines: x.startLine === x.endLine ? `${x.startLine}` : `${x.startLine}-${x.endLine}`, label: x.body.split('\n')[0]!.slice(0, 60) }))
+      const messageId = await c.box.post({ kind: 'prompt', to, text: composePrompt(reviewPrompt(chosen, String(b.header ?? ''), typeof b.extra === 'string' ? b.extra : undefined), context) })
+      await writeComments(c, ws, source, all.map(x => (ids.includes(x.id) ? { ...x, state: 'sent', sentTo: { terminal: to, messageId } } : x)))
+      return { value: { terminalId: to, messageId } }
+    }
+  }
+  return undefined
+}
 let ready: Promise<Ctx> | undefined
 
 function context(): Promise<Ctx> {
@@ -130,7 +237,7 @@ let heads = new Map<string, { revision: number; openThreads: number; updated: nu
 
 function terminalsNow(me: string): TerminalInfo[] {
   return liveTerminals(terminalDocs, me, Date.now()).map(t => ({
-    id: t.id, workspace: ARTIFACT_WS, cwd: t.cwd, label: t.label, ...(t.pin ? { map: t.pin } : {}),
+    id: t.id, workspace: wsNow(), cwd: t.cwd, label: t.label, ...(t.pin ? { map: t.pin } : {}),
     lastSeen: t.seenAt, status: t.isWorking ? 'working' : 'idle',
   }))
 }
@@ -191,9 +298,11 @@ async function answer(method: string, path: string, body?: unknown): Promise<unk
   // `/api/canvas/orders/rev/3` → `GET /canvas/:/rev/:`: the name and the numbers are the variable segments.
   const route = `${method} /${parts.slice(1).map((p, i) => (i === 1 || /^\d+$/.test(p) ? ':' : p)).join('/')}`
   const b = (body ?? {}) as Record<string, unknown>
+  const exact = await reviewCall(c, `${method} ${url.pathname.slice('/api'.length)}`, url, b)
+  if (exact) return exact.value
   switch (route) {
-    case 'GET /workspaces': return [WORKSPACE]
-    case 'POST /workspaces': return WORKSPACE
+    case 'GET /workspaces': return [await pageWorkspace(c)]
+    case 'POST /workspaces': return pageWorkspace(c)
     case 'GET /side': return []
     case 'GET /terminals': return terminalsNow(c.me)
     case 'POST /terminals/:/messages': {
@@ -247,7 +356,7 @@ function watchThreads(c: Ctx, name: string) {
   let first = true
   const stop = c.db.collection(`maps/${name}/threads`).onSnapshot(s => {
     if (first || s.metadata.fromCache) { first = false; return }
-    emit({ topic: 'canvas', workspace: ARTIFACT_WS, name, revision: heads.get(name)?.revision ?? 0, by: 'agent' })
+    emit({ topic: 'canvas', workspace: wsNow(), name, revision: heads.get(name)?.revision ?? 0, by: 'agent' })
   }, lost)
   watched = { name, stop }
 }
@@ -276,16 +385,36 @@ export function startDbEvents(send: Emit, online: (ok: boolean) => void) {
       const before = heads
       heads = next
       if (firstHeads) { firstHeads = false; return }
-      if (next.size !== before.size || [...next.keys()].some(k => !before.has(k))) send({ topic: 'canvas-list', workspace: ARTIFACT_WS })
+      if (next.size !== before.size || [...next.keys()].some(k => !before.has(k))) send({ topic: 'canvas-list', workspace: wsNow() })
       for (const [name, h] of next) {
         const b = before.get(name)
         if (b && (b.revision !== h.revision || b.openThreads !== h.openThreads || b.updated !== h.updated)) {
-          send({ topic: 'canvas', workspace: ARTIFACT_WS, name, revision: h.revision, by: 'agent' })
+          send({ topic: 'canvas', workspace: wsNow(), name, revision: h.revision, by: 'agent' })
         }
       }
     }, lost)
 
-    const tell = () => send({ topic: 'terminals', terminals: terminalsNow(c.me) })
+    const tell = () => {
+      const terminals = terminalsNow(c.me)
+      if (useSnapshots.getState().isLive !== terminals.length > 0) useSnapshots.setState({ isLive: terminals.length > 0 })
+      send({ topic: 'terminals', terminals })
+    }
+
+    // A new upload of a map's code: the review showing that repository reads it again.
+    c.db.collection('code').onSnapshot(s => {
+      if (s.metadata.fromCache) return
+      const before = useSnapshots.getState().heads
+      const next = Object.fromEntries(s.docs.map(d => [d.id, d.data() as CodeHead]))
+      const wasWatching = isWatchingCode
+      isWatchingCode = true
+      useSnapshots.setState({ heads: next })
+      for (const k of [...bodies.keys()]) {
+        const [map, gen] = [k.slice(0, k.lastIndexOf(':')), k.slice(k.lastIndexOf(':') + 1)]
+        if (next[map]?.gen !== gen) bodies.delete(k)
+      }
+      if (!wasWatching) return
+      for (const h of new Set(Object.entries(next).filter(([n, h]) => before[n]?.gen !== h.gen).map(([, h]) => h.root))) send({ topic: 'repo-changed', workspace: h, paths: [] })
+    }, lost)
     c.db.collection('terminals').onSnapshot(s => {
       if (s.metadata.fromCache && !s.docs.length) return
       terminalDocs = s.docs.map(d => ({ id: d.id, data: d.data() as Partial<TerminalDoc> }))

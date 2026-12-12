@@ -200,7 +200,7 @@ function Rail({ onHelp }: { onHelp: () => void }) {
         <button role="tab" className="rail-btn" aria-selected={tab === 'canvas'} onClick={() => setTab('canvas')} title="지도 (⌘1)">
           <Shapes size={16} />지도
         </button>
-        <button role="tab" className="rail-btn" aria-selected={tab === 'review'} disabled={IN_ARTIFACT} onClick={() => setTab('review')} title={counted ? `리뷰 (⌘2) · ${counted}${fileCount ? ` 파일 ${fileCount}개` : ''}` : '리뷰 (⌘2)'}>
+        <button role="tab" className="rail-btn" aria-selected={tab === 'review'} onClick={() => setTab('review')} title={counted ? `리뷰 (⌘2) · ${counted}${fileCount ? ` 파일 ${fileCount}개` : ''}` : '리뷰 (⌘2)'}>
           <FileDiff size={16} /><span>리뷰{fileCount ? <> <span className="count">{fileCount > 999 ? '999+' : fileCount}</span></> : null}</span>
           {drafts > 0 && <span className="badge agent" title={`보내기 전 코멘트 ${drafts}개`}>{drafts}</span>}
         </button>
@@ -235,7 +235,7 @@ export function App() {
       useApp.setState({ workspaces: all })
       const fromUrl = new URLSearchParams(location.search).get('ws')
       // An artifact page shows the one repository its artifact belongs to.
-      const start = IN_ARTIFACT ? ARTIFACT_WS : fromUrl ?? local.get('workspace')
+      const start = IN_ARTIFACT ? all[0]?.path ?? ARTIFACT_WS : fromUrl ?? local.get('workspace')
       if (start) await openWorkspace(start).catch(e => toast(e.message, 'error'))
       setBooted(true)
     })()
@@ -243,7 +243,7 @@ export function App() {
 
   // The review's git info feeds the top bar's branch and worktree list, whichever tab is open.
   useEffect(() => {
-    if (workspace && !IN_ARTIFACT && useReview.getState().home !== workspace.path) void useReview.getState().init(workspace.path)
+    if (workspace && useReview.getState().home !== workspace.path) void useReview.getState().init(workspace.path)
   }, [workspace?.path]) // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
@@ -251,7 +251,7 @@ export function App() {
       const mod = e.metaKey || e.ctrlKey
       if (mod && shortcutKey(e).toLowerCase() === 'k') { e.preventDefault(); setPalette(!useApp.getState().paletteOpen) }
       else if (mod && e.key === '1') { e.preventDefault(); setTab('canvas') }
-      else if (mod && e.key === '2' && !IN_ARTIFACT) { e.preventDefault(); setTab('review') }
+      else if (mod && e.key === '2') { e.preventDefault(); setTab('review') }
       else if (mod && !IN_ARTIFACT && !e.shiftKey && !e.altKey && shortcutKey(e).toLowerCase() === 'j') { e.preventDefault(); useSide.getState().toggle() }
       else if (e.key === '?' && !isTypingTarget(e.target)) { e.preventDefault(); setHelp(h => !h) }
     }

@@ -19,6 +19,8 @@ import { refBase } from '../../../shared/mapFiles.ts'
 import { useCanvas } from '../canvas/store.ts'
 import { WorkspaceMenu } from '../WorkspaceMenu.tsx'
 import { REVIEW_CHANGE_LABEL } from '../canvas/words.ts'
+import { IN_ARTIFACT, useSnapshots } from '../dbBackend.ts'
+import { sourceKey } from '../../../shared/review.ts'
 
 type LogEntry = { sha: string; short: string; subject: string; author: string; date: number; refs: string }
 
@@ -171,17 +173,40 @@ function ViewMenu() {
       <button ref={ref} className="iconbtn" aria-pressed={!ignoreWhitespace || wrap || context !== 3} title="보기 설정" onClick={() => setOpen(o => !o)}><Settings2 size={14} /></button>
       {open && (
         <Popover anchor={ref.current} onClose={() => setOpen(false)} align="end" width={250}>
-          <button className="menu-item" aria-checked={ignoreWhitespace} onClick={() => toggle('ignoreWhitespace')}><span className="grow">Hide whitespace changes</span><kbd>w</kbd>{ignoreWhitespace && <Check size={13} />}</button>
+          {/* A snapshot holds the diff with git's default context, whitespace included: it cannot answer other settings. */}
+          {!IN_ARTIFACT && <button className="menu-item" aria-checked={ignoreWhitespace} onClick={() => toggle('ignoreWhitespace')}><span className="grow">Hide whitespace changes</span><kbd>w</kbd>{ignoreWhitespace && <Check size={13} />}</button>}
           <button className="menu-item" aria-checked={wrap} onClick={() => toggle('wrap')}><span className="grow">Wrap long lines</span>{wrap && <Check size={13} />}</button>
-          <div className="menu-sep" />
-          <div className="menu-label">Context lines</div>
-          <div className="seg" style={{ margin: '2px 6px 6px' }}>
-            {[0, 3, 5, 10, 25].map(n => <button key={n} aria-pressed={context === n} onClick={() => setContext(n)}>{n}</button>)}
-          </div>
+          {!IN_ARTIFACT && (
+            <>
+              <div className="menu-sep" />
+              <div className="menu-label">Context lines</div>
+              <div className="seg" style={{ margin: '2px 6px 6px' }}>
+                {[0, 3, 5, 10, 25].map(n => <button key={n} aria-pressed={context === n} onClick={() => setContext(n)}>{n}</button>)}
+              </div>
+            </>
+          )}
         </Popover>
       )}
     </>
   )
+}
+
+/**
+ * On an artifact page, which upload of the code the review shows: the terminal that took it and when, or, with none of
+ * the viewer's terminals live, that it is the last one and stays as it is until a terminal binds again.
+ */
+function SnapshotLabel({ map }: { map: string }) {
+  const { root, source } = useReview()
+  const head = useSnapshots(s => s.heads[map])
+  const isLive = useSnapshots(s => s.isLive)
+  useNow(true, 30_000)
+  const when = (at: number) => (relTime(at) === '방금' ? '방금' : `${relTime(at)}에`)
+  if (!head || head.root !== root || sourceKey(head.source) !== sourceKey(source)) return <span className="muted snapshot-label">스냅샷 없음 · 묶인 터미널에서 턴이 한 번 끝나면 올라와</span>
+  const left = head.skipped.length ? ` · 빠진 파일 ${head.skipped.length}개` : ''
+  const title = head.skipped.map(x => `${x.path}: ${{ secret: '비밀 파일일 수 있어 올리지 않음', binary: '바이너리', too_large: '너무 큼' }[x.reason]}`).join('\n')
+  return isLive
+    ? <span className="muted snapshot-label" title={title}>{head.by.label}이 {when(head.at)} 올림{left}</span>
+    : <span className="muted snapshot-label" title={title}><b>터미널 없음</b> · {relTime(head.at)} 스냅샷 · 읽기 전용{left}</span>
 }
 
 /** A bound map holds the review on its code: what it shows, and the way to change it (on the map, not here). */
@@ -195,7 +220,7 @@ function BoundBar() {
       </span>
       <span className="ref-pick static" title={root}><FolderGit2 size={13} /><b className="ellipsis">{root?.split('/').pop()}</b></span>
       <span className="bound-source">{source.kind === 'branch' && source.compare === 'WORKTREE' ? `${sourceLabel(source).split(' ← ')[1]} 이후 지금까지(커밋 안 한 것 포함)` : sourceLabel(source)}</span>
-      <button className="btn sm" onClick={editCode}>코드 기준 바꾸기</button>
+      {IN_ARTIFACT ? <SnapshotLabel map={bound.map} /> : <button className="btn sm" onClick={editCode}>코드 기준 바꾸기</button>}
       <span className="grow" />
       <ViewMenu />
       <button className="iconbtn" title="Refresh (r)" onClick={() => void refresh()}><RefreshCw size={14} className={loading ? 'spin' : ''} /></button>
@@ -242,6 +267,14 @@ function SourceBar() {
     else if (kind === 'pr') setSource({ kind: 'pr' })
   }
   if (bound && !editing) return <BoundBar />
+  // An artifact page has no git of its own: it reviews a map's code from its terminal's uploads, and nothing else.
+  if (IN_ARTIFACT) return (
+    <div className="source-bar bound">
+      <span className="muted">이 지도는 코드에 묶여 있지 않아. 아티팩트 화면의 리뷰는 코드에 묶인 지도를 열었을 때 그 코드를 보여 줘.</span>
+      <span className="grow" />
+      <ViewMenu />
+    </div>
+  )
   return (
     <div className={`source-bar ${editing ? 'editing' : ''}`}>
       {editing && <span className="bound-chip"><MapIcon size={13} /><span className="ellipsis">지도 <b>{bound?.title}</b>의 기준 바꾸는 중</span></span>}
@@ -480,7 +513,7 @@ export function ReviewView() {
         case 'v': if (file) { toggleViewed(file); if (!viewed[file.path]) { const next = files.slice(i + 1).find(f => !viewed[f.path]); if (next) select(next.path) } } break
         case 'u': setMode('unified'); break
         case 's': setMode('split'); break
-        case 'w': toggle('ignoreWhitespace'); break
+        case 'w': if (!IN_ARTIFACT) toggle('ignoreWhitespace'); break
         case 'r': void refresh(); break
         case 'm': setNavTab(t => (t === 'files' ? 'comments' : 'files')); break
         case 'Escape': if (fileView) closeFile(); break

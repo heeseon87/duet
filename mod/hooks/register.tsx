@@ -5,6 +5,7 @@ import type { ArtifactTarget, Held, Link, Maps, MapSummary, Waiting } from './du
 import { TOOLS } from './tools'
 import { artifactMailbox, artifactStore } from './artifactStore'
 import { startPage } from './page'
+import { snapshotGit, uploadCode, type Uploader } from './snapshots'
 import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
@@ -28,6 +29,9 @@ type Outgoing = { id: string; text: string; state: 'queued' | 'delivered' | 'wor
  * `pin` is the map `/duet` pinned in this terminal; `told` is the pin this session's model last heard of.
  */
 const st = {
+  /** The maps' code uploads to the artifact (snapshots.ts), and the last failure told, so a repeat is not told again. */
+  uploader: { isRunning: false, isWanted: false } as Uploader,
+  uploadNote: '',
   session: '',
   label: '',
   cwd: '',
@@ -382,6 +386,8 @@ async function pumpMail($: EngineInterface, target: ArtifactTarget) {
     if (!st.isMailing) {
       st.isMailing = true
       st.mapsAt = 0
+      // The page reads the maps' code from the last upload: one now, so a terminal that just bound has one there.
+      shareCode($)
     }
     if (startedAt - st.presence.readAt >= PRESENCE_READ_MS) await aside(async () => { st.presence = { at: await poll.presenceAt(), readAt: startedAt } })
     if (startedAt - st.mapsAt >= SLOW_MS) await aside(async () => { st.mapsAt = startedAt; await refreshStatus($) })
@@ -438,6 +444,24 @@ async function runMail($: EngineInterface, box: Mailbox, d: DbDoc<Mail>) {
   } catch (e) {
     await box.mark(d.id, { state: 'lost', reason: `코멘트를 지도에 남기지 못했어: ${e instanceof Error ? e.message : String(e)}` }).catch(() => undefined)
   }
+}
+
+/** Uploads the maps' code to the bound artifact, in the background (snapshots.ts). */
+function shareCode($: EngineInterface) {
+  const mail = st.mail
+  if (!st.isOn || !mail) return
+  void artifactTarget($).then(target => {
+    if (!target || target.slug !== mail.slug) return
+    return uploadCode(st.uploader, {
+      store: storeOf($, target.slug), db: mail.db, workspace: target.workspace, by: { terminal: st.session, label: st.label },
+      git: snapshotGit($), exists: p => $.fs.exists(p),
+      note: text => {
+        if (text === st.uploadNote) return
+        st.uploadNote = text
+        $.ui.log(text)
+      },
+    })
+  }).catch(() => undefined)
 }
 
 /** This terminal in the artifact's terminals list: when what it shows changed, and every BEAT_MS as a heartbeat. */
@@ -672,6 +696,7 @@ export const register: Register = on => {
       // Duet clears the wait with the turn's end; the calls left here have no answer to wait for.
       st.waits.clear()
       reportTurn($, e.turnId, 'end')
+      shareCode($)
     }
     st.quietAt = Date.now()
     const held = st.held

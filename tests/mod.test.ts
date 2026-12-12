@@ -299,7 +299,7 @@ describe('the declaration a Duet artifact needs', () => {
     const old = { db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }] }, user: {} }
     expect(withPageRules(old)).toEqual(PAGE_CAPABILITIES)
     const own = { db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }], other: 1 }, files: { x: 1 } }
-    expect(withPageRules(own)).toEqual({ db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }, { path: 'terminals', read: 'view', write: 'owner' }], other: 1 }, files: { x: 1 }, user: {} })
+    expect(withPageRules(own)).toEqual({ db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }, { path: 'terminals', read: 'view', write: 'owner' }, { path: 'code', read: 'view', write: 'owner' }], other: 1 }, files: { x: 1 }, user: {} })
     expect(withPageRules(undefined)).toEqual(PAGE_CAPABILITIES)
   })
 })
