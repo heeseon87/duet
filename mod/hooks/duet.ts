@@ -250,7 +250,29 @@ export function withArtifact(table: unknown, folder: string, slug: string): Reco
 }
 
 /** What a Duet artifact may use: its database, where only the owner writes the maps, and who is viewing. */
-export const PAGE_CAPABILITIES = { db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }] }, user: {} }
+/**
+ * What a Duet artifact declares. Only its owner writes the maps (the agent reads them) and the terminals list;
+ * `user` gives the mod and the page the id of the person's private mailbox (`data/users/{id}`).
+ */
+export const PAGE_CAPABILITIES = {
+  db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }, { path: 'terminals', read: 'view', write: 'owner' }] },
+  user: {},
+}
+
+type Rule = { path: string; read?: string; write?: string }
+
+/**
+ * The declaration an artifact needs for this mod: its own, with the rules and `user` it lacks added (a rule this
+ * version brought, to an artifact an older one made). Undefined when it lacks nothing; rules it has stay as they are.
+ */
+export function withPageRules(caps: unknown): Record<string, unknown> | undefined {
+  const have = (caps && typeof caps === 'object' ? caps : {}) as Record<string, unknown>
+  const db = (have.db && typeof have.db === 'object' ? have.db : {}) as { rules?: Rule[] }
+  const rules = Array.isArray(db.rules) ? db.rules : []
+  const missing = PAGE_CAPABILITIES.db.rules.filter(r => !rules.some(h => h.path === r.path))
+  if (!missing.length && have.user) return undefined
+  return { ...have, db: { ...db, rules: [...rules, ...missing] }, user: have.user ?? {} }
+}
 
 const escapeHtml = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
 

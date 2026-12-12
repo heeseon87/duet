@@ -3,11 +3,13 @@ import type { EngineInterface, HttpResponse, Register, Timer } from 'claude-code
 import { argsOf, artifactFor, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, linkOf, newMapOf, noRepo, notConnected, pinNote, runDuet, saidOf, statusText, unreachable, unreachableForPerson, waitingOf } from './duet'
 import type { ArtifactTarget, Held, Link, Maps, MapSummary, Waiting } from './duet'
 import { TOOLS } from './tools'
-import { artifactStore } from './artifactStore'
+import { artifactMailbox, artifactStore } from './artifactStore'
 import { startPage } from './page'
 import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
+import { DbError, type Db, type DbDoc } from './shared/artifactDb'
+import { actionOf, BEAT_MS, pollEvery, replyOnThread, SLOW_MS, writeTerminal, type Mail, type Mailbox } from './shared/mailbox'
 
 /** How long the server holds a poll open: under the 30 s one `$.http.fetch` may take. */
 const WAIT_MS = 20_000
@@ -56,6 +58,19 @@ const st = {
   isPolling: false,
   retryAt: 0,
   timer: undefined as Timer | undefined,
+  /**
+   * The person's mailbox in the artifact this folder is bound to: then the terminal polls it and never the Duet
+   * server. `isMailing`: its last look worked (the status line is on). `released`: prompts this module let go of,
+   * whose final state may not have landed when the next look reads them.
+   */
+  mail: undefined as { slug: string; box: Mailbox; poll: Mailbox; db: Db } | undefined,
+  isMailing: false,
+  mailAt: 0,
+  slowdown: 1,
+  presence: { at: undefined as number | undefined, readAt: 0 },
+  mapsAt: 0,
+  beat: { at: 0, version: undefined as number | undefined, sent: '' },
+  released: new Set<string>(),
 }
 
 function call($: EngineInterface, method: string, path: string, payload?: unknown): Promise<HttpResponse> {
@@ -103,8 +118,8 @@ async function refreshStatus($: EngineInterface) {
   st.maps = maps
   // A map deleted since it was pinned takes the pin with it.
   if (st.pin !== undefined && !maps.some(m => m.name === st.pin)) await setPin($, undefined)
-  // The status line still follows the server's link: an artifact's maps show only while a server is there too.
-  if (!now.isArtifact || st.isRegistered) show($, linkOf(maps, st.touched, st.pin))
+  // An artifact's maps show while this terminal reaches its mailbox (or, unbound before, a Duet server).
+  if (!now.isArtifact || st.isRegistered || st.isMailing) show($, linkOf(maps, st.touched, st.pin))
   await tellPin($)
 }
 
@@ -175,6 +190,7 @@ async function followSession($: EngineInterface) {
   st.isRegistered = false
   st.said = undefined
   st.waits.clear()
+  st.beat = { at: 0, version: undefined, sent: '' }
 }
 
 /** Finds the server (its port and token), the workspace this folder belongs to, and registers this terminal. */
@@ -244,6 +260,7 @@ async function openPage($: EngineInterface) {
     const page = await startPage($, st.cwd, st.duetHome)
     if (page.kind === 'skipped') return
     if (page.isNew) await notice($, 'Duet 아티팩트를 만들고 이 저장소를 묶었어. 지도는 이제 이 아티팩트에 남아. 화면은 1~2분 동안 올리는 중이야.')
+    if (page.warning) await notice($, page.warning)
     page.upload?.then(
       url => { if (url) void notice($, `Duet 화면을 올렸어: ${url}`) },
       (e: unknown) => void notice($, `Duet 화면을 올리지 못했어: ${e instanceof Error ? e.message : String(e)}`),
@@ -260,6 +277,8 @@ async function turnOff($: EngineInterface) {
   st.timer?.cancel()
   st.timer = undefined
   if (st.isRegistered) await call($, 'DELETE', `/api/terminals/${st.session}`).catch(() => undefined)
+  if (st.mail) await writeTerminal(st.mail.db, st.session, null, st.beat.version).catch(() => undefined)
+  leaveMail()
   st.isRegistered = false
   st.server = undefined
   st.workspace = undefined
@@ -295,7 +314,12 @@ async function pump($: EngineInterface) {
   const quiet = held && !st.isTurnRunning ? heldQuiet(held, Date.now() - st.quietAt) : undefined
   if (held && quiet) void letGo($, held.id, quiet.answer)
   void pruneAgents($)
-  if (!st.isOn || st.isPolling || Date.now() < st.retryAt) return
+  if (!st.isOn || st.isPolling) return
+  // A folder bound to an artifact talks to its mailbox only; one unbound since goes back to the Duet server.
+  const target = await artifactTarget($)
+  if (target) return pumpMail($, target)
+  if (st.mail) leaveMail()
+  if (Date.now() < st.retryAt) return
   st.isPolling = true
   try {
     if (!(await connect($))) return
@@ -319,6 +343,85 @@ async function pump($: EngineInterface) {
   }
 }
 
+function leaveMail() {
+  st.mail = undefined
+  st.isMailing = false
+  st.mailAt = 0
+  st.mapsAt = 0
+  st.presence = { at: undefined, readAt: 0 }
+}
+
+/** How often the page's presence is read: a page that opens is seen within this, one that closes within PRESENT_MS more. */
+const PRESENCE_READ_MS = 10_000
+
+/**
+ * Looks at the mailbox, at the pace `pollEvery` gives: each look starts after the last one ended. The maps (for the
+ * status line) are read on the slow pace, the page's presence every PRESENCE_READ_MS.
+ */
+async function pumpMail($: EngineInterface, target: ArtifactTarget) {
+  const startedAt = Date.now()
+  if (startedAt < st.mailAt) return
+  st.isPolling = true
+  let isLimited = false
+  // A failed side read (presence, maps, heartbeat) does not keep the inbox from being read.
+  const aside = async (what: () => Promise<unknown>) => {
+    try { await what() } catch (e) { if (limited(e)) isLimited = true }
+  }
+  try {
+    await followSession($)
+    // Bound since it registered with a Duet server: that server forgets it, or it would hold messages no one takes.
+    if (st.isRegistered) {
+      await call($, 'DELETE', `/api/terminals/${st.session}`).catch(() => undefined)
+      st.isRegistered = false
+      st.server = undefined
+    }
+    if (st.mail?.slug !== target.slug) st.mail = { slug: target.slug, ...(await artifactMailbox($, target.slug)) }
+    const { box, poll, db } = st.mail
+    for (const d of await poll.inbox(st.session)) await handleMail($, box, d)
+    if (!st.isMailing) {
+      st.isMailing = true
+      st.mapsAt = 0
+    }
+    if (startedAt - st.presence.readAt >= PRESENCE_READ_MS) await aside(async () => { st.presence = { at: await poll.presenceAt(), readAt: startedAt } })
+    if (startedAt - st.mapsAt >= SLOW_MS) await aside(async () => { st.mapsAt = startedAt; await refreshStatus($) })
+    await aside(() => beat(db))
+  } catch (e) {
+    if (limited(e)) isLimited = true
+    else {
+      // The artifacts server is away, or the artifact: the mailbox is kept for the reports still to come.
+      st.isMailing = false
+      show($, { kind: 'off' })
+    }
+  } finally {
+    st.slowdown = isLimited ? Math.min(st.slowdown * 2, 32) : 1
+    // Paced from this look's start: a look that took long does not stretch the gap.
+    st.mailAt = startedAt + pollEvery(st.presence.at, Date.now(), st.slowdown)
+    st.isPolling = false
+  }
+}
+
+const limited = (e: unknown) => e instanceof DbError && e.code === 'resource_exhausted'
+
+/** One mail of this terminal's inbox: let go when too old, answered when an ask, run when a prompt finds it free. */
+async function handleMail($: EngineInterface, box: Mailbox, d: DbDoc<Mail>) {
+  const action = actionOf(d, Date.now(), st.held !== undefined)
+  if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: d.data.state === 'queued' ? '2분 동안 이 메일을 맡은 터미널이 없었어' : '곁질문에 2분 안에 답하지 못했어' })
+  else if (action === 'answer') { if (await box.take(d)) void answerMail($, box, d.id, d.data.text) }
+  else if (action === 'run') { if (await box.take(d)) take($, { id: d.id, text: d.data.text, state: 'delivered' }) }
+  else if (action === 'vouch') await box.vouch(d)
+  else if (action === 'resume' && !st.released.has(d.id)) st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
+}
+
+/** This terminal in the artifact's terminals list: when what it shows changed, and every BEAT_MS as a heartbeat. */
+async function beat(db: Db) {
+  const doc = { label: st.label, cwd: st.cwd, ...(st.pin === undefined ? {} : { pin: st.pin }), isWorking: st.isTurnRunning }
+  const sent = JSON.stringify(doc)
+  const now = Date.now()
+  if (sent === st.beat.sent && now - st.beat.at < BEAT_MS) return
+  const version = await writeTerminal(db, st.session, { ...doc, seenAt: now }, st.beat.version)
+  st.beat = { at: now, version, sent }
+}
+
 /** Duet's message becomes a prompt of this session, as if the person typed it here: it runs once the session is idle. */
 function take($: EngineInterface, m: Outgoing) {
   st.held = { id: m.id, text: m.text, isWorking: false }
@@ -340,19 +443,43 @@ function take($: EngineInterface, m: Outgoing) {
  * not a turn runs, and nothing of it is kept here (the message Duet may hold is not touched). No `effort`: a level other
  * than the session's can cost a cache write of the whole conversation, so the prompt asks for haste instead.
  */
+async function forkAnswer($: EngineInterface, prompt: string): Promise<{ answer: string } | { reason: string; status?: number }> {
+  const r = await $.model.fork({ prompt }).catch((e: unknown) => ({ isAnswered: false as const, reason: e instanceof Error ? e.message : String(e) }))
+  return r.isAnswered ? { answer: r.text } : { reason: r.reason, ...('status' in r && typeof r.status === 'number' ? { status: r.status } : {}) }
+}
+
 async function answerAsk($: EngineInterface, ask: { id: string; prompt: string }) {
-  const r = await $.model.fork({ prompt: ask.prompt }).catch((e: unknown) => ({ isAnswered: false as const, reason: e instanceof Error ? e.message : String(e) }))
-  const body = r.isAnswered ? { answer: r.text } : { reason: r.reason, status: 'status' in r ? r.status : undefined }
+  const body = await forkAnswer($, ask.prompt)
   await call($, 'POST', `/api/terminals/${st.session}/asks/${ask.id}`, body).catch(() => undefined)
 }
 
+/** A side question from the mailbox: its answer, or why there is none, goes on the mail. */
+async function answerMail($: EngineInterface, box: Mailbox, id: string, prompt: string) {
+  const body = await forkAnswer($, prompt)
+  await box.mark(id, 'answer' in body ? { state: 'done', answer: body.answer } : { state: 'lost', ...body }).catch(() => undefined)
+}
+
+/** A mail answer is kept whole up to this; the thread gets REPLY_MAX of it. */
+const ANSWER_MAX = 50_000
+
 async function report($: EngineInterface, id: string, change: { state: 'working' } | { state: 'done'; answer?: string }) {
+  if (st.mail) return reportMail($, st.mail, id, change).catch(() => undefined)
   await call($, 'POST', `/api/terminals/${st.session}/messages/${id}`, change).catch(() => undefined)
+}
+
+/** Where a prompt from the mailbox stands; its answer goes on the mail, and on the thread it came from. */
+async function reportMail($: EngineInterface, mail: { slug: string; box: Mailbox }, id: string, change: { state: 'working' } | { state: 'done'; answer?: string }) {
+  if (change.state === 'working') { await mail.box.mark(id, { state: 'working' }); return }
+  const answer = change.answer?.trim()
+  const was = await mail.box.mark(id, { state: 'done', ...(answer ? { answer: answer.slice(0, ANSWER_MAX) } : {}) })
+  if (was?.origin && answer) await replyOnThread(storeOf($, mail.slug), was.origin, id, answer, st.session)
 }
 
 async function letGo($: EngineInterface, id: string, answer: string | undefined, notice?: string) {
   if (st.held?.id === id) st.held = undefined
-  if (notice) await $.session.append({ message: { type: 'system', content: [{ type: 'text', text: notice }] } }).catch(() => undefined)
+  st.released.add(id)
+  // A system row appended here is not drawn in the terminal: a log line is.
+  if (notice) $.ui.log(notice)
   await report($, id, { state: 'done', answer })
 }
 
@@ -477,6 +604,8 @@ export const register: Register = on => {
     }
     if (st.isRegistered) await call($, 'DELETE', `/api/terminals/${st.session}`).catch(() => undefined)
     st.isRegistered = false
+    // The list loses the session that ended; one that goes on under a new id writes itself anew.
+    if (st.mail) await writeTerminal(st.mail.db, st.session, null, st.beat.version).catch(() => undefined)
     return next(e)
   })
 

@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { argsOf, artifactFor, duetHomeOf, filesToPublish, PAGE_CAPABILITIES, placeholderPage, replyJson, withArtifact, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
+import { argsOf, artifactFor, duetHomeOf, filesToPublish, PAGE_CAPABILITIES, placeholderPage, replyJson, withArtifact, withPageRules, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
 import { MOD_SHARED, modShared } from '../scripts/mod-shared.ts'
 import { modTools, modToolSpecs } from '../scripts/mod-tools.ts'
 
@@ -290,5 +290,16 @@ describe('what the terminal does, for Duet\'s rail', () => {
     expect(waitingOf('Write', { file_path: '/w/src/a.ts', content: '' }, '/w')).toEqual({ kind: 'permission', text: 'Write · src/a.ts' })
     expect(waitingOf('Write', { file_path: '/w2/a.ts', content: '' }, '/w')).toEqual({ kind: 'permission', text: 'Write · /w2/a.ts' })
     expect(waitingOf('mcp__x__y', undefined)).toEqual({ kind: 'permission', text: 'mcp__x__y' })
+  })
+})
+
+describe('the declaration a Duet artifact needs', () => {
+  it('adds the rules and user an older artifact lacks, and keeps what it has', () => {
+    expect(withPageRules(PAGE_CAPABILITIES)).toBeUndefined()
+    const old = { db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }] }, user: {} }
+    expect(withPageRules(old)).toEqual(PAGE_CAPABILITIES)
+    const own = { db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }], other: 1 }, files: { x: 1 } }
+    expect(withPageRules(own)).toEqual({ db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }, { path: 'terminals', read: 'view', write: 'owner' }], other: 1 }, files: { x: 1 }, user: {} })
+    expect(withPageRules(undefined)).toEqual(PAGE_CAPABILITIES)
   })
 })

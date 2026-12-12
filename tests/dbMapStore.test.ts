@@ -21,13 +21,14 @@ describe('the artifact db replies', () => {
 
   it('reads a document, its version, and a missing one', async () => {
     const db = replies({ db_get: fixture('02-get-hit') })
-    expect(await db.get('fix/a')).toEqual({ id: 'a', data: { n: '두', revision: 9 }, version: 1 })
+    expect(await db.get('fix/a')).toEqual({ id: 'a', data: { n: '두', revision: 9 }, version: 1, updatedAt: Date.parse('2026-12-12T08:31:07.928886Z') })
     expect(await replies({ db_get: fixture('03-get-miss') }).get('fix/none')).toBeNull()
   })
 
   it('reads a collection in the order the query asked', async () => {
     const docs = await replies({ db_query: fixture('04-query') }).query('fix', { orderBy: '-revision' })
     expect(docs.map(d => [d.id, d.version])).toEqual([['b', 1], ['a', 1]])
+    expect(docs[0]!.updatedAt).toBe(Date.parse('2026-12-12T08:31:07.934866Z'))
   })
 
   it('gives each op its new version, and names the op a version mismatch is about', async () => {

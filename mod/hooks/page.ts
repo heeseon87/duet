@@ -2,11 +2,11 @@
 // (mod/web), and bound to the repository's folder in $DUET_HOME/artifacts.json so the map tools write to its db.
 import type { EngineInterface } from 'claude-code'
 import { ARTIFACTS } from './artifactStore'
-import { artifactFor, filesToPublish, PAGE_CAPABILITIES, placeholderPage, replyJson, withArtifact } from './duet'
+import { artifactFor, filesToPublish, PAGE_CAPABILITIES, placeholderPage, replyJson, withArtifact, withPageRules } from './duet'
 import { blockOf, summaryOf, type McpReply } from './shared/artifactDb'
 
 export type PageStart =
-  | { kind: 'bound'; slug: string; isNew: boolean; upload?: Promise<string> }
+  | { kind: 'bound'; slug: string; isNew: boolean; upload?: Promise<string>; warning?: string }
   | { kind: 'skipped'; why: string }
 
 async function tool($: EngineInterface, name: string, args: Record<string, unknown>): Promise<McpReply> {
@@ -80,6 +80,17 @@ async function upload($: EngineInterface, cwd: string, slug: string, build: { di
   }
 }
 
+/** Adds what the artifact's declaration lacks for this mod; declaring again keeps its files and its data. */
+async function declare($: EngineInterface, slug: string): Promise<void> {
+  const d = replyJson(await tool($, 'read_declaration', { slug })) as { capabilities?: unknown; version?: string; read?: string }
+  const next = withPageRules(d.capabilities)
+  if (!next) return
+  // A public artifact needs its title as well: leave it as it is rather than guess.
+  if (d.read === 'public') throw new Error('공개된 아티팩트라 선언을 바꾸지 않았어')
+  const shared = d.read === 'users' || d.read === 'org' ? { shared_live: d.read } : {}
+  replyJson(await tool($, 'declare_capabilities', { slug, base_version: d.version, capabilities: next, ...shared }))
+}
+
 /**
  * Binds the repository `cwd` is in to its Duet artifact, making one when there is none, and starts the upload of
  * the page when the artifact does not serve this mod's build. Only the making is waited for: the upload takes a
@@ -87,15 +98,17 @@ async function upload($: EngineInterface, cwd: string, slug: string, build: { di
  */
 export async function startPage($: EngineInterface, cwd: string, duetHome: string): Promise<PageStart> {
   const build = await localBuild($)
-  if (!build) return { kind: 'skipped', why: '이 mod에는 올릴 Duet 화면(mod/web)이 없어' }
-  const root = await git($, cwd, ['rev-parse', '--show-toplevel'])
-  if (!root) return { kind: 'skipped', why: 'git 저장소 밖이야' }
   const tablePath = `${duetHome}/artifacts.json`
   const bound = artifactFor(cwd, await readTable($, tablePath))
   if (bound) {
-    const upload$ = remoteBuild($, bound.slug).then(hash => (hash === build.hash ? '' : upload($, cwd, bound.slug, build)))
-    return { kind: 'bound', slug: bound.slug, isNew: false, upload: upload$ }
+    // Before the upload, which publishes on the version this leaves.
+    const warning = await declare($, bound.slug).then(() => undefined, (e: unknown) => `Duet 아티팩트의 db 규칙을 고치지 못했어: ${e instanceof Error ? e.message : String(e)}`)
+    const upload$ = build && remoteBuild($, bound.slug).then(hash => (hash === build.hash ? '' : upload($, cwd, bound.slug, build)))
+    return { kind: 'bound', slug: bound.slug, isNew: false, upload: upload$, ...(warning ? { warning } : {}) }
   }
+  if (!build) return { kind: 'skipped', why: '이 mod에는 올릴 Duet 화면(mod/web)이 없어' }
+  const root = await git($, cwd, ['rev-parse', '--show-toplevel'])
+  if (!root) return { kind: 'skipped', why: 'git 저장소 밖이야' }
   const name = root.slice(root.lastIndexOf('/') + 1)
   const made = replyJson(await tool($, 'publish_version', { title: `Duet · ${name}`, icon: 'map', content: placeholderPage(name) })) as { slug: string; version: string }
   await tool($, 'declare_capabilities', { slug: made.slug, base_version: made.version, capabilities: PAGE_CAPABILITIES }).then(replyJson)
