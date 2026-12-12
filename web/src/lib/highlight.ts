@@ -92,6 +92,67 @@ export const PALETTES: { id: string; label: string; light: string }[] = [
   { id: 'min', label: 'Min', light: 'min-light' },
 ]
 
+// Only the grammars and themes Duet names are bundled: shiki's full catalog adds hundreds of chunks, and an artifact
+// takes at most 256 files a publish. Each import names its module literally so Vite splits it into its own chunk.
+const THEMES: Record<string, () => Promise<unknown>> = {
+  'github-light': () => import('@shikijs/themes/github-light'),
+  'vitesse-light': () => import('@shikijs/themes/vitesse-light'),
+  'one-light': () => import('@shikijs/themes/one-light'),
+  'catppuccin-latte': () => import('@shikijs/themes/catppuccin-latte'),
+  'rose-pine-dawn': () => import('@shikijs/themes/rose-pine-dawn'),
+  'solarized-light': () => import('@shikijs/themes/solarized-light'),
+  'everforest-light': () => import('@shikijs/themes/everforest-light'),
+  'kanagawa-lotus': () => import('@shikijs/themes/kanagawa-lotus'),
+  'gruvbox-light-medium': () => import('@shikijs/themes/gruvbox-light-medium'),
+  'material-theme-lighter': () => import('@shikijs/themes/material-theme-lighter'),
+  'night-owl-light': () => import('@shikijs/themes/night-owl-light'),
+  'ayu-light': () => import('@shikijs/themes/ayu-light'),
+  'light-plus': () => import('@shikijs/themes/light-plus'),
+  'min-light': () => import('@shikijs/themes/min-light'),
+}
+
+const LANGS: Record<string, () => Promise<unknown>> = {
+  typescript: () => import('@shikijs/langs/typescript'),
+  tsx: () => import('@shikijs/langs/tsx'),
+  javascript: () => import('@shikijs/langs/javascript'),
+  jsx: () => import('@shikijs/langs/jsx'),
+  kotlin: () => import('@shikijs/langs/kotlin'),
+  java: () => import('@shikijs/langs/java'),
+  swift: () => import('@shikijs/langs/swift'),
+  go: () => import('@shikijs/langs/go'),
+  rust: () => import('@shikijs/langs/rust'),
+  python: () => import('@shikijs/langs/python'),
+  ruby: () => import('@shikijs/langs/ruby'),
+  json: () => import('@shikijs/langs/json'),
+  jsonc: () => import('@shikijs/langs/jsonc'),
+  yaml: () => import('@shikijs/langs/yaml'),
+  toml: () => import('@shikijs/langs/toml'),
+  xml: () => import('@shikijs/langs/xml'),
+  html: () => import('@shikijs/langs/html'),
+  css: () => import('@shikijs/langs/css'),
+  scss: () => import('@shikijs/langs/scss'),
+  markdown: () => import('@shikijs/langs/markdown'),
+  mdx: () => import('@shikijs/langs/mdx'),
+  sql: () => import('@shikijs/langs/sql'),
+  bash: () => import('@shikijs/langs/bash'),
+  groovy: () => import('@shikijs/langs/groovy'),
+  dockerfile: () => import('@shikijs/langs/dockerfile'),
+  properties: () => import('@shikijs/langs/properties'),
+  graphql: () => import('@shikijs/langs/graphql'),
+  proto: () => import('@shikijs/langs/proto'),
+  vue: () => import('@shikijs/langs/vue'),
+  svelte: () => import('@shikijs/langs/svelte'),
+  c: () => import('@shikijs/langs/c'),
+  cpp: () => import('@shikijs/langs/cpp'),
+  csharp: () => import('@shikijs/langs/csharp'),
+  php: () => import('@shikijs/langs/php'),
+  lua: () => import('@shikijs/langs/lua'),
+  ini: () => import('@shikijs/langs/ini'),
+  mermaid: () => import('@shikijs/langs/mermaid'),
+  make: () => import('@shikijs/langs/make'),
+  diff: () => import('@shikijs/langs/diff'),
+}
+
 let palette = PALETTES[0]
 export function setPalette(id: string) {
   palette = PALETTES.find(p => p.id === id) ?? PALETTES[0]
@@ -102,8 +163,7 @@ const loadedThemes = new Set<string>()
 
 async function ensureTheme(h: HighlighterCore, name: string) {
   if (loadedThemes.has(name)) return
-  const { bundledThemes } = await import('shiki/themes')
-  const loader = (bundledThemes as Record<string, () => Promise<unknown>>)[name]
+  const loader = THEMES[name]
   if (loader) await h.loadTheme(loader as never)
   loadedThemes.add(name)
 }
@@ -112,13 +172,12 @@ const failed = new Set<string>()
 
 async function highlighter(): Promise<HighlighterCore> {
   core ??= (async () => {
-    const [{ createHighlighterCore }, { createJavaScriptRegexEngine }, { bundledThemes }] = await Promise.all([
+    const [{ createHighlighterCore }, { createJavaScriptRegexEngine }] = await Promise.all([
       import('shiki/core'),
       import('shiki/engine/javascript'),
-      import('shiki/themes'),
     ])
     return createHighlighterCore({
-      themes: [bundledThemes['github-light']().then(t => { loadedThemes.add((t as { default: { name: string } }).default.name); return t })],
+      themes: [THEMES['github-light']().then(t => { loadedThemes.add((t as { default: { name: string } }).default.name); return t as never })],
       langs: [],
       engine: createJavaScriptRegexEngine(),
     })
@@ -130,8 +189,7 @@ async function ensureLang(h: HighlighterCore, lang: string): Promise<boolean> {
   if (loaded.has(lang)) return true
   if (failed.has(lang)) return false
   try {
-    const { bundledLanguages } = await import('shiki/langs')
-    const loader = (bundledLanguages as Record<string, () => Promise<unknown>>)[lang]
+    const loader = LANGS[lang]
     if (!loader) { failed.add(lang); return false }
     await h.loadLanguage(loader as never)
     loaded.add(lang)

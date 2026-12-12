@@ -1,0 +1,9 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "{\"error\":{\"code\":\"invalid_argument\",\"message\":\"nothing was read: path is missing or empty\",\"status\":400}}"
+  }
+ ],
+ "isError": true
+}

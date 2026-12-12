@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { argsOf, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
+import { argsOf, artifactFor, duetHomeOf, filesToPublish, PAGE_CAPABILITIES, placeholderPage, replyJson, withArtifact, withPageRules, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
+import { MOD_SHARED, modShared } from '../scripts/mod-shared.ts'
 import { modTools, modToolSpecs } from '../scripts/mod-tools.ts'
 
 const sent: Held = { id: 'msg1', text: '트랜잭션 경계를 여기로 옮기면 어때?', isWorking: false }
@@ -217,6 +218,46 @@ describe('the terminal mod', () => {
     expect(readFileSync(new URL('../mod/hooks/tools.ts', import.meta.url), 'utf8')).toBe(modTools())
   })
 
+  it('finds the artifact a folder keeps its maps in, the deepest workspace that holds it', () => {
+    const slug = (n: number) => `0000000${n}-0000-4000-8000-000000000000`
+    const table = { '/w': slug(1), '/w/app/': slug(2), '/other': slug(3), '/w/bad': 'not-a-slug' }
+    expect(artifactFor('/w/app/src', table)).toEqual({ workspace: '/w/app', slug: slug(2) })
+    expect(artifactFor('/w', table)).toEqual({ workspace: '/w', slug: slug(1) })
+    expect(artifactFor('/w/bad/x', table)).toEqual({ workspace: '/w', slug: slug(1) })
+    expect(artifactFor('/wide', table)).toBeUndefined()
+    expect(artifactFor('/w', null)).toBeUndefined()
+  })
+
+  it('binds a folder to its artifact and keeps the other folders', () => {
+    const slug = '00000001-0000-4000-8000-000000000000'
+    expect(withArtifact({ '/a': 'x', note: 1 }, '/w/', slug)).toEqual({ '/a': 'x', note: 1, '/w': slug })
+    expect(withArtifact(null, '/w', slug)).toEqual({ '/w': slug })
+    expect(artifactFor('/w/src', withArtifact([], '/w', slug))).toEqual({ workspace: '/w', slug })
+  })
+
+  it('makes a placeholder page that names the repository safely and lets only the owner write maps', () => {
+    const page = placeholderPage('a<b>"c')
+    expect(page).toContain('Duet · a&#60;b&#62;&#34;c')
+    expect(page).toContain('<meta name="claude:search"')
+    expect(page.startsWith('<!DOCTYPE html>')).toBe(true)
+    expect(PAGE_CAPABILITIES.db.rules).toContainEqual({ path: 'maps', read: 'view', write: 'owner' })
+  })
+
+  it('reads an artifacts tool answer, and throws its error text', () => {
+    expect(replyJson({ content: [{ type: 'text', text: '{"slug":"s","version":"v"}' }], isError: false })).toEqual({ slug: 's', version: 'v' })
+    expect(() => replyJson({ content: [{ type: 'text', text: 'only files this session is allowed to read' }], isError: true })).toThrow('only files')
+  })
+
+  it('publishes every copied file under its path in the copy, without macOS folder files', () => {
+    expect(filesToPublish('/g/duet-web/index.html\n/g/duet-web/assets/a.js\n/g/duet-web/.DS_Store\n/elsewhere/x\n', '/g/duet-web')).toEqual([
+      { as: 'index.html', path: '/g/duet-web/index.html' }, { as: 'assets/a.js', path: '/g/duet-web/assets/a.js' },
+    ])
+  })
+
+  it('carries up-to-date copies of the shared modules it needs', () => {
+    for (const name of MOD_SHARED) expect(readFileSync(new URL(`../mod/hooks/shared/${name}.ts`, import.meta.url), 'utf8'), name).toBe(modShared(name))
+  })
+
   it('carries the drawing guide on the create tool, which sits in every prompt', async () => {
     const { INSTRUCTIONS } = await import('../server/agent/canvasTools.ts')
     const TOOLS = modToolSpecs()
@@ -249,5 +290,16 @@ describe('what the terminal does, for Duet\'s rail', () => {
     expect(waitingOf('Write', { file_path: '/w/src/a.ts', content: '' }, '/w')).toEqual({ kind: 'permission', text: 'Write · src/a.ts' })
     expect(waitingOf('Write', { file_path: '/w2/a.ts', content: '' }, '/w')).toEqual({ kind: 'permission', text: 'Write · /w2/a.ts' })
     expect(waitingOf('mcp__x__y', undefined)).toEqual({ kind: 'permission', text: 'mcp__x__y' })
+  })
+})
+
+describe('the declaration a Duet artifact needs', () => {
+  it('adds the rules and user an older artifact lacks, and keeps what it has', () => {
+    expect(withPageRules(PAGE_CAPABILITIES)).toBeUndefined()
+    const old = { db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }] }, user: {} }
+    expect(withPageRules(old)).toEqual(PAGE_CAPABILITIES)
+    const own = { db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }], other: 1 }, files: { x: 1 } }
+    expect(withPageRules(own)).toEqual({ db: { rules: [{ path: 'maps', read: 'view', write: 'interact' }, { path: 'terminals', read: 'view', write: 'owner' }, { path: 'code', read: 'view', write: 'owner' }], other: 1 }, files: { x: 1 }, user: {} })
+    expect(withPageRules(undefined)).toEqual(PAGE_CAPABILITIES)
   })
 })

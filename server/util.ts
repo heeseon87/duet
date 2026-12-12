@@ -1,3 +1,4 @@
+import { StatusError, type Runner } from '../shared/gitReads.ts'
 import { execFile } from 'node:child_process'
 import { createHash, randomBytes } from 'node:crypto'
 import { mkdirSync, readFileSync, renameSync, writeFileSync, appendFileSync, existsSync } from 'node:fs'
@@ -89,8 +90,11 @@ export async function git(cwd: string, args: string[], opts: { env?: NodeJS.Proc
   return res.stdout
 }
 
-export class HttpError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message)
-  }
+/** The server's errors carry the status they answer with; a shared read throws the same class. */
+export class HttpError extends StatusError {}
+
+/** The shared reads' runner: `run` with the server's environment under the read's own. */
+export const nodeRunner: Runner = async (cwd, cmd, args, o = {}) => {
+  const r = await run(cmd, args, { cwd, timeout: o.timeoutMs, maxBuffer: 128 * 1024 * 1024, env: { ...process.env, ...o.env } })
+  return { code: r.code, stdout: r.stdout, stderr: r.stderr }
 }

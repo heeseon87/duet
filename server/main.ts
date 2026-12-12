@@ -10,13 +10,15 @@ import type { CanvasThread, ContextItem, DiffSource, ReviewComment, ReviewRepo, 
 import { decisionOfTarget, deliveryOf, fileOfRef, openerOf, type CanvasDecision, type CanvasPatch, type CanvasRevision, type Delivery } from '../shared/canvas.ts'
 import { bindingOf, lastTurn, type SideChat } from '../shared/side.ts'
 import { refBase } from '../shared/mapFiles.ts'
+import { StatusError } from '../shared/gitReads.ts'
 import { DUET_HOME, HttpError, readJson, writeJson, ensureDir, newId, slugOf } from './util.ts'
 import { codeHere, gitInfo, grep, headAt, listFiles, log as gitLog, readAt, repoOf, toplevel, workspaceName, currentBranch, mainRoot } from './git/repo.ts'
 import { computeDiff } from './git/diff.ts'
 import { findRepos } from './fs/repos.ts'
 import { prList, prView } from './git/pr.ts'
-import { composePrompt } from './prompt.ts'
+import { commentPrompt, composePrompt, decisionPrompt, madeOf } from '../shared/prompt.ts'
 import { CANVAS_TOOLS, runCanvasTool, type CanvasToolName } from './agent/canvasTools.ts'
+import { localMapStore, NODE_TOOL_ENV } from './agent/nodeToolEnv.ts'
 import { Terminals, workspaceFor } from './terminals.ts'
 import { CanvasStore } from './canvas/store.ts'
 import { readComments, reviewPrompt, sourceKey, writeComments } from './review/comments.ts'
@@ -296,7 +298,8 @@ const server = createServer(async (req, res) => {
     const out = await r.handler({ req, res, url, params })
     if (!res.headersSent) send(res, 200, out ?? { ok: true })
   } catch (e) {
-    const status = e instanceof HttpError ? e.status : 500
+    // A shared read (git, PR) throws the class the server's own errors extend.
+    const status = e instanceof StatusError ? e.status : 500
     if (status === 500) console.error(e)
     if (!res.headersSent) send(res, status, { error: (e as Error).message })
   }
@@ -479,22 +482,8 @@ route('POST', '/api/canvas/:name/patch', async ({ req, params }) => {
   const b = await body<{ ws: string; patch: CanvasPatch; note?: string; baseRevision?: number }>(req)
   return canvas.update(knownWorkspace(b.ws), params.name, b.patch, 'person', b.note, b.baseRevision)
 })
-/**
- * A made decision as its thread keeps it (`said`) and as the prompt lists it, with the side questions asked about it:
- * the agent did not see those, as they were answered from a fork of its conversation.
- */
-function madeOf(d: CanvasDecision, map: string, chats: SideChat[] = []) {
-  const opt = d.options.find(o => o.id === d.chosen)
-  const letter = (d.chosen ?? '').replace(`${d.id}-`, '')
-  return {
-    letter,
-    said: `${letter}로 정함${d.rationale ? ` · 이유 ${d.rationale}` : ''}`,
-    lines: [`- 질문: ${d.id} ${d.question}`, `- 고른 선택지: ${d.chosen} ${opt?.text ?? ''}`, ...(d.rationale ? [`- 이유: ${d.rationale}`] : []), ...sideDigest(chats, map, d)],
-  }
-}
 /** The thread a decision's choice is kept on: its last. */
 const decisionThread = (threads: CanvasThread[], id: string) => threads.filter(t => t.target === id).pop()
-const AFTER_CHOICE = '다른 선택지에 딸린 요소는 지도에서 정리했고, 고른 쪽 요소에는 결정 표시가 남아 있어.'
 /** The person's choice. With `notify` it also goes to the terminal, kept like a comment as a thread on the decision. */
 route('POST', '/api/canvas/:name/choose', async ({ req, params }) => {
   const b = await body<{ ws: string; decision: string; option: string | null; rationale?: string; notify?: boolean; terminalId?: string }>(req)
@@ -504,22 +493,12 @@ route('POST', '/api/canvas/:name/choose', async ({ req, params }) => {
   if (!to) return cur
   const d = cur.map.decisions!.find(x => x.id === b.decision)!
   const threads = canvas.threads(ws, params.name)
-  const made = madeOf(d, params.name, sides.list(ws))
+  const made = madeOf(d)
   const messageId = newId('m-')
   const last = decisionThread(threads, b.decision)
   const thread = canvas.addThreadItem(ws, params.name, { threadId: last?.id, target: b.decision, who: 'person', text: made.said, terminal: to.id, messageId })
-  const sent = deliver(
-    to,
-    [
-      `[캔버스 결정] 지도 "${cur.map.title}" (${params.name}, rev ${cur.revision})에서 결정 하나를 정했어.`,
-      ...made.lines,
-      '',
-      `${AFTER_CHOICE} 이 결정에 맞게 다음 작업을 이어 가 줘.`,
-      `(thread ${thread.id}: 답은 채팅으로 하고, 설계가 바뀌면 canvas_update로 지도도 고쳐 줘.)`,
-    ].join('\n'),
-    [{ kind: 'canvas', map: params.name, target: b.decision, label: `${b.decision} → ${made.letter}` }],
-    messageId,
-  )
+  const p = decisionPrompt({ title: cur.map.title, name: params.name, revision: cur.revision }, [{ d, extra: sideDigest(sides.list(ws), params.name, d) }], [thread.id])
+  const sent = deliver(to, p.text, p.context, messageId)
   return { ...cur, ...sent, thread }
 })
 /**
@@ -537,25 +516,19 @@ route('POST', '/api/canvas/:name/decided', async ({ req, params }) => {
   const chats = sides.list(ws)
   const threads = made.map(d => {
     const last = decisionThread(canvas.threads(ws, params.name), d.id)
-    return canvas.addThreadItem(ws, params.name, { threadId: last?.id, target: d.id, who: 'person', text: madeOf(d, params.name).said, terminal: to.id, messageId })
+    return canvas.addThreadItem(ws, params.name, { threadId: last?.id, target: d.id, who: 'person', text: madeOf(d).said, terminal: to.id, messageId })
   })
-  const sent = deliver(
-    to,
-    [
-      `[캔버스 결정] 지도 "${cur.map.title}" (${params.name}, rev ${cur.revision})에서 결정 ${made.length === 1 ? '하나' : `${made.length}개`}를 정했어.`,
-      ...made.flatMap((d, i) => [...(i ? [''] : []), ...madeOf(d, params.name, chats).lines]),
-      '',
-      `${AFTER_CHOICE} ${made.length === 1 ? '이 결정에' : '이 결정들에'} 맞게 다음 작업을 이어 가 줘.`,
-      `(thread ${threads.map(t => t.id).join(', ')}: 답은 채팅으로 하고, 설계가 바뀌면 canvas_update로 지도도 고쳐 줘.)`,
-    ].join('\n'),
-    made.map(d => ({ kind: 'canvas' as const, map: params.name, target: d.id, label: `${d.id} → ${madeOf(d, params.name).letter}` })),
-    messageId,
-  )
+  const p = decisionPrompt({ title: cur.map.title, name: params.name, revision: cur.revision }, made.map(d => ({ d, extra: sideDigest(chats, params.name, d) })), threads.map(t => t.id))
+  const sent = deliver(to, p.text, p.context, messageId)
   return { sent: made.map(d => d.id), ...sent }
 })
 route('POST', '/api/canvas/:name/restore', async ({ req, params }) => {
-  const b = await body<{ ws: string; revision: number }>(req)
-  return canvas.restore(knownWorkspace(b.ws), params.name, b.revision)
+  const b = await body<{ ws: string; revision: number; expected?: number }>(req)
+  const ws = knownWorkspace(b.ws)
+  // `expected`: the revision the person saw; a map that moved on since is not taken back.
+  const now = canvas.get(ws, params.name).revision
+  if (b.expected !== undefined && now !== b.expected) throw new HttpError(409, `지도가 그사이 rev ${now}으로 바뀌어서 되돌리지 않았어.`)
+  return canvas.restore(ws, params.name, b.revision)
 })
 route('DELETE', '/api/canvas/:name', ({ url, params }) => { canvas.remove(knownWorkspace(url.searchParams.get('ws')), params.name) })
 /** A comment on the canvas: kept as a thread on the target, and sent to the terminal as a prompt (`prompt` when it says more). */
@@ -563,13 +536,9 @@ function commentOn(ws: string, name: string, to: TerminalInfo, c: { target: stri
   const cur = canvas.get(ws, name)
   const messageId = newId('m-')
   const thread = canvas.addThreadItem(ws, name, { threadId: c.threadId, target: c.target, who: 'person', text: c.text, terminal: to.id, messageId })
-  const where = c.target ? `"${thread.targetLabel}" (${c.target})` : '지도 전체'
-  const sent = deliver(
-    to,
-    `[캔버스 코멘트] 지도 "${cur.map.title}" (${name}, rev ${cur.revision})의 ${where}에 대해:\n\n${c.prompt ?? c.text}\n\n(thread ${thread.id}: 답은 채팅으로 하고, 설계가 바뀌면 canvas_update로 지도도 고쳐 줘.)`,
-    [{ kind: 'canvas', map: name, target: c.target, label: thread.targetLabel }],
-    messageId,
-  )
+  const prompt = commentPrompt({ title: cur.map.title, name, revision: cur.revision, target: c.target, targetLabel: thread.targetLabel, threadId: thread.id, text: c.prompt ?? c.text })
+  terminals.send(to.id, prompt, messageId)
+  const sent = { terminalId: to.id }
   return { thread, ...sent, messageId }
 }
 route('POST', '/api/canvas/:name/comment', async ({ req, params }) => {
@@ -694,7 +663,7 @@ route('POST', '/api/terminals/:id/tools/:tool', async ({ req, params }) => {
   if (!TERMINAL_TOOLS.has(name)) throw new HttpError(404, `no tool ${params.tool}`)
   const args = z.object(CANVAS_TOOLS[name].shape).safeParse(await body(req))
   if (!args.success) return { isError: true, text: z.prettifyError(args.error) }
-  return runCanvasTool(canvas, t.workspace, name, args.data, { terminal: t })
+  return runCanvasTool(localMapStore(canvas, t.workspace), NODE_TOOL_ENV, t.workspace, name, args.data, { terminal: t })
 })
 
 // ------------------------------------------------------------------ start

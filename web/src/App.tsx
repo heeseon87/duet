@@ -1,7 +1,8 @@
 import { useEffect, useRef, useState } from 'react'
 import { FileDiff, Keyboard, MessagesSquare, Palette as PaletteIcon, Signpost, RotateCw, Search, Shapes, Terminal, WifiOff } from 'lucide-react'
-import type { TerminalInfo } from '../../shared/protocol.ts'
-import { connection, subscribe } from './api.ts'
+import type { TerminalInfo, Workspace } from '../../shared/protocol.ts'
+import { api, connection, subscribe } from './api.ts'
+import { ARTIFACT_WS, IN_ARTIFACT } from './dbBackend.ts'
 import { local, targetTerminal, useApp } from './state.ts'
 import { doingOf } from './terminalTarget.ts'
 import { Popover, isTypingTarget, shortcutKey } from './lib/ui.tsx'
@@ -228,10 +229,11 @@ export function App() {
 
   useEffect(() => {
     void (async () => {
-      const all = await fetch('/api/workspaces').then(r => r.json()).catch(() => [])
+      const all = await api.get<Workspace[]>('/api/workspaces').catch(() => [])
       useApp.setState({ workspaces: all })
       const fromUrl = new URLSearchParams(location.search).get('ws')
-      const start = fromUrl ?? local.get('workspace')
+      // An artifact page shows the one repository its artifact belongs to.
+      const start = IN_ARTIFACT ? all[0]?.path ?? ARTIFACT_WS : fromUrl ?? local.get('workspace')
       if (start) await openWorkspace(start).catch(e => toast(e.message, 'error'))
       setBooted(true)
     })()

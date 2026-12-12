@@ -3,7 +3,12 @@ import { existsSync, realpathSync, statSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
 import type { DiffSource, GitInfo, MapCode } from '../../shared/protocol.ts'
-import { git, HttpError, run } from '../util.ts'
+import { git, HttpError, nodeRunner, run } from '../util.ts'
+import * as shared from '../../shared/gitReads.ts'
+import { isSafeRef, refsOf } from '../../shared/codeSource.ts'
+
+// The parsing of refs and code sources is shared with the terminal mod, which runs the canvas tools itself.
+export { codeSourceOf, isSafeRef } from '../../shared/codeSource.ts'
 
 /** The working tree root that contains `path`, or an error if it is not in a git repo. */
 export async function toplevel(path: string): Promise<string> {
@@ -49,59 +54,12 @@ export async function workspaceName(root: string): Promise<string> {
 }
 
 export async function currentBranch(root: string): Promise<string | undefined> {
-  const b = (await git(root, ['symbolic-ref', '--short', '-q', 'HEAD'], { allowFail: true })).trim()
-  return b || undefined
+  return shared.currentBranch(nodeRunner, root)
 }
 
-export async function gitInfo(root: string): Promise<GitInfo> {
-  const [branch, head, refs, wt, status, originHead] = await Promise.all([
-    currentBranch(root),
-    git(root, ['rev-parse', '--verify', '-q', 'HEAD'], { allowFail: true }),
-    git(root, ['for-each-ref', '--sort=-committerdate', '--format=%(refname)%00%(refname:short)%00%(upstream:short)%00%(committerdate:unix)', 'refs/heads', 'refs/remotes'], { allowFail: true }),
-    git(root, ['worktree', 'list', '--porcelain'], { allowFail: true }),
-    git(root, ['status', '--porcelain=v1', '-uall'], { allowFail: true }),
-    git(root, ['symbolic-ref', '--short', '-q', 'refs/remotes/origin/HEAD'], { allowFail: true }),
-  ])
-  const branches: GitInfo['branches'] = []
-  for (const line of refs.split('\n')) {
-    if (!line) continue
-    const [full, short, upstream, date] = line.split('\0')
-    if (full.endsWith('/HEAD')) continue
-    branches.push({ name: short, remote: full.startsWith('refs/remotes/'), current: short === branch && full.startsWith('refs/heads/'), upstream: upstream || undefined, updated: Number(date) * 1000 })
-  }
-  const worktrees: GitInfo['worktrees'] = []
-  let cur: GitInfo['worktrees'][number] | undefined
-  for (const line of wt.split('\n')) {
-    if (line.startsWith('worktree ')) {
-      cur = { path: line.slice(9), current: false }
-      cur.current = cur.path === root
-      worktrees.push(cur)
-    } else if (cur && line.startsWith('HEAD ')) cur.head = line.slice(5)
-    else if (cur && line.startsWith('branch ')) cur.branch = line.slice(7).replace(/^refs\/heads\//, '')
-    else if (cur && line === 'bare') cur.bare = true
-  }
-  return {
-    root,
-    branch,
-    head: head.trim() || undefined,
-    branches,
-    worktrees,
-    defaultBase: pickDefaultBase(branches, originHead.trim(), branch),
-    dirtyCount: status.split('\n').filter(Boolean).length,
-  }
-}
+export const gitInfo = (root: string): Promise<GitInfo> => shared.gitInfo(nodeRunner, root)
 
-/** origin/HEAD first; else the usual trunk names. reviewr fell back the same way. */
-function pickDefaultBase(branches: GitInfo['branches'], originHead: string, current?: string): string | undefined {
-  const names = new Set(branches.map(b => b.name))
-  const candidates = [originHead, 'origin/main', 'origin/master', 'origin/ktx', 'origin/develop', 'main', 'master', 'develop']
-  return candidates.find(c => c && names.has(c) && c !== current)
-}
-
-export async function listFiles(root: string): Promise<string[]> {
-  const out = await git(root, ['ls-files', '-co', '--exclude-standard'], { maxBuffer: 128 * 1024 * 1024 })
-  return out.split('\n').filter(Boolean)
-}
+export const listFiles = (root: string): Promise<string[]> => shared.listFiles(nodeRunner, root)
 
 /** listFiles, synchronously: for a canvas tool call, which runs to its end in one go. Empty outside a git tree. */
 export function listFilesSync(root: string): string[] {
@@ -111,15 +69,9 @@ export function listFilesSync(root: string): string[] {
   } catch { return [] }
 }
 
-export type LogEntry = { sha: string; short: string; subject: string; author: string; date: number; refs: string }
+export type { GrepHit, LogEntry } from '../../shared/gitReads.ts'
 
-export async function log(root: string, ref = 'HEAD', limit = 60): Promise<LogEntry[]> {
-  const out = await git(root, ['log', `-n${limit}`, '--format=%H%x00%h%x00%s%x00%an%x00%ct%x00%D', ref, '--'], { allowFail: true })
-  return out.split('\n').filter(Boolean).map(line => {
-    const [sha, short, subject, author, date, refs] = line.split('\0')
-    return { sha, short, subject, author, date: Number(date) * 1000, refs }
-  })
-}
+export const log = (root: string, ref = 'HEAD', limit = 60) => shared.gitLog(nodeRunner, root, ref, limit)
 
 /** The commit HEAD was on at a moment, per the reflog; where the reflog does not reach back, the last commit made before it. */
 export async function headAt(root: string, ms: number): Promise<{ sha: string; subject: string; date: number } | undefined> {
@@ -148,28 +100,7 @@ export async function readAt(root: string, ref: string, path: string): Promise<s
   return res.code === 0 ? res.stdout : undefined
 }
 
-/** Refs come from the browser: allow names and ids, never options or revision tricks with spaces. */
-export function isSafeRef(ref: string): boolean {
-  return /^[\w./@{}~^-]+$/.test(ref) && !ref.startsWith('-') && !ref.includes('..')
-}
-
-export type GrepHit = { path: string; line: number; text: string }
-
-export async function grep(root: string, query: string, limit = 400): Promise<GrepHit[]> {
-  if (!query.trim()) return []
-  const res = await run('rg', ['--line-number', '--no-heading', '--color=never', '--max-columns=300', '--smart-case', '--fixed-strings', '-m', '50', '--', query, '.'], { cwd: root, timeout: 15_000 })
-  // rg exits 1 for "no matches"; a missing rg (ENOENT) falls back to git grep.
-  const rgWorked = res.code === 0 || (res.code === 1 && !/ENOENT/.test(res.stderr))
-  const out = rgWorked ? res.stdout : await git(root, ['grep', '-n', '-I', '-F', '--', query], { allowFail: true })
-  const hits: GrepHit[] = []
-  for (const line of out.split('\n')) {
-    const m = /^(?:\.\/)?(.+?):(\d+):(.*)$/.exec(line)
-    if (!m) continue
-    hits.push({ path: m[1], line: Number(m[2]), text: m[3] })
-    if (hits.length >= limit) break
-  }
-  return hits
-}
+export const grep = (root: string, query: string, limit = 400) => shared.grep(nodeRunner, root, query, limit)
 
 /**
  * The code a map made in `cwd` is about: its tree from the current commit on, the working tree included, so what is
@@ -191,8 +122,7 @@ export function codeHere(cwd: string, home?: string): MapCode | undefined {
 
 /** The refs of a source that `root` cannot resolve to a commit: a review of commits from another repository shows nothing. */
 export function missingRefs(root: string, source: DiffSource): string[] {
-  const refs = source.kind === 'branch' ? [source.base, source.compare] : source.kind === 'commits' ? [source.from, source.to] : []
-  return refs.filter((ref): ref is string => !!ref && ref !== 'WORKTREE').filter(ref => {
+  return refsOf(source).filter(ref => {
     try {
       execFileSync('git', ['rev-parse', '--verify', '-q', `${ref}^{commit}`], { cwd: root, stdio: 'ignore', windowsHide: true, env: { ...process.env, GIT_OPTIONAL_LOCKS: '0' } })
       return false
@@ -202,22 +132,3 @@ export function missingRefs(root: string, source: DiffSource): string[] {
   })
 }
 
-/** What a map made to review code is bound to, as the tool takes it: `pr`, `pr:123`, `branch:main...feat`, `commits:a..b`. */
-export function codeSourceOf(text: string): DiffSource | undefined {
-  const [kind, rest = ''] = text.trim().split(/:(.*)/s)
-  const refs = (...r: string[]) => r.every(isSafeRef)
-  if (kind === 'pr') {
-    if (rest === '') return { kind: 'pr' }
-    return /^\d+$/.test(rest) ? { kind: 'pr', number: Number(rest) } : undefined
-  }
-  if (kind === 'branch') {
-    const [base, compare = 'WORKTREE'] = rest.split('...')
-    return base && (compare === 'WORKTREE' || refs(compare)) && refs(base) ? { kind: 'branch', base, compare } : undefined
-  }
-  if (kind === 'commits') {
-    const [a, b] = rest.split('..')
-    if (b === undefined) return a && refs(a) ? { kind: 'commits', to: a } : undefined
-    return a && b && refs(a, b) ? { kind: 'commits', from: a, to: b } : undefined
-  }
-  return undefined
-}

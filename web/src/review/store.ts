@@ -6,6 +6,7 @@ import { sendingTo } from '../terminalTarget.ts'
 import { reanchor } from './anchor.ts'
 import { filesUnder, labelOf, type CanvasMap } from '../../../shared/canvas.ts'
 import { useCanvas } from '../canvas/store.ts'
+import { IN_ARTIFACT } from '../dbBackend.ts'
 
 export type ViewMode = 'unified' | 'split'
 export type Draft = { path: string; side: 'old' | 'new'; start: number; end: number; excerpt: string; editing?: string }
@@ -243,6 +244,9 @@ export const useReview = create<ReviewState>((set, get) => ({
     if (!root) return
     const gen = ++generation
     if (!quiet) set({ loading: true, error: undefined })
+    // On an artifact page the review shows what a terminal uploaded: a refresh asks it for a new upload, which the
+    // page hears of and reads quietly.
+    if (!quiet && IN_ARTIFACT) void api.post('/api/review/upload', { ws: root }).catch(() => undefined)
     try {
       const [diff, comments, info] = await Promise.all([
         api.post<DiffResult>('/api/review/diff', { ws: root, source, context, ignoreWhitespace }),

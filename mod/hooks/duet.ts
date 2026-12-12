@@ -223,3 +223,79 @@ export function waitingOf(tool: string, input: unknown, cwd?: string): Waiting {
   const near = what !== undefined && cwd && what.startsWith(`${cwd}/`) ? what.slice(cwd.length + 1) : what
   return { kind: 'permission', text: lineOf(near === undefined ? tool : `${tool} · ${near}`) }
 }
+
+/** A workspace whose maps live in a Duet artifact's database, as `~/.duet/artifacts.json` names it. */
+export type ArtifactTarget = { workspace: string; slug: string }
+
+/**
+ * The artifact for the folder a terminal runs in: the workspace (a key of `artifacts.json`, `{ "<folder>": "<slug>" }`)
+ * that is the folder or holds it, the deepest when several do. Anything else in the file is ignored.
+ */
+export function artifactFor(cwd: string, table: unknown): ArtifactTarget | undefined {
+  if (typeof table !== 'object' || table === null) return undefined
+  let best: ArtifactTarget | undefined
+  for (const [key, slug] of Object.entries(table)) {
+    const workspace = key.replace(/\/+$/, '')
+    if (typeof slug !== 'string' || !/^[0-9a-f-]{36}$/.test(slug) || !workspace) continue
+    if (cwd !== workspace && !cwd.startsWith(`${workspace}/`)) continue
+    if (!best || workspace.length > best.workspace.length) best = { workspace, slug }
+  }
+  return best
+}
+
+/** `artifacts.json` with `folder` bound to `slug`; other entries stay as they were. */
+export function withArtifact(table: unknown, folder: string, slug: string): Record<string, unknown> {
+  const rest = typeof table === 'object' && table !== null && !Array.isArray(table) ? table as Record<string, unknown> : {}
+  return { ...rest, [folder.replace(/\/+$/, '')]: slug }
+}
+
+/** What a Duet artifact may use: its database, where only the owner writes the maps, and who is viewing. */
+/**
+ * What a Duet artifact declares. Only its owner writes the maps (the agent reads them) and the terminals list;
+ * `user` gives the mod and the page the id of the person's private mailbox (`data/users/{id}`).
+ */
+export const PAGE_CAPABILITIES = {
+  db: { rules: [{ path: 'maps', read: 'view', write: 'owner' }, { path: 'terminals', read: 'view', write: 'owner' }, { path: 'code', read: 'view', write: 'owner' }] },
+  user: {},
+}
+
+type Rule = { path: string; read?: string; write?: string }
+
+/**
+ * The declaration an artifact needs for this mod: its own, with the rules and `user` it lacks added (a rule this
+ * version brought, to an artifact an older one made). Undefined when it lacks nothing; rules it has stay as they are.
+ */
+export function withPageRules(caps: unknown): Record<string, unknown> | undefined {
+  const have = (caps && typeof caps === 'object' ? caps : {}) as Record<string, unknown>
+  const db = (have.db && typeof have.db === 'object' ? have.db : {}) as { rules?: Rule[] }
+  const rules = Array.isArray(db.rules) ? db.rules : []
+  const missing = PAGE_CAPABILITIES.db.rules.filter(r => !rules.some(h => h.path === r.path))
+  if (!missing.length && have.user) return undefined
+  return { ...have, db: { ...db, rules: [...rules, ...missing] }, user: have.user ?? {} }
+}
+
+const escapeHtml = (s: string) => s.replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`)
+
+/** The page a new artifact holds until the mod has uploaded Duet's own. */
+export function placeholderPage(repo: string): string {
+  const name = escapeHtml(repo)
+  return `<!DOCTYPE html>
+<html lang="ko"><head><meta charset="utf-8"><title>Duet · ${name}</title>
+<meta name="claude:search" content="${name} 저장소의 Duet 설계 지도와 코드 리뷰. 터미널의 Claude Code가 지도를 그린다.">
+</head><body style="font-family:system-ui,sans-serif;padding:3rem;color:#444">
+<h1 style="font-weight:600">Duet · ${name}</h1><p>터미널의 mod가 Duet 화면을 올리고 있어. 1~2분 뒤에 새로 고쳐 줘.</p>
+</body></html>
+`
+}
+
+/** The JSON summary an artifacts tool answers with first; an error answer throws its text. */
+export function replyJson(r: { content?: { type: string; text?: string }[]; isError?: boolean }): Record<string, unknown> {
+  const text = (r.content ?? []).find(b => b.type === 'text')?.text ?? ''
+  if (r.isError) throw new Error(text.slice(0, 400) || 'artifacts tool failed')
+  try { return JSON.parse(text) as Record<string, unknown> } catch { throw new Error(`artifacts tool answered: ${text.slice(0, 200)}`) }
+}
+
+/** The files to publish from a copy of the build: every file under `dir` as its path there; macOS folder files left out. */
+export function filesToPublish(found: string, dir: string): { as: string; path: string }[] {
+  return found.split('\n').filter(p => p.startsWith(`${dir}/`) && !p.endsWith('/.DS_Store')).map(path => ({ as: path.slice(dir.length + 1), path }))
+}

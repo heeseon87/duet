@@ -1,11 +1,6 @@
-import { existsSync } from 'node:fs'
-import { isAbsolute, relative, resolve } from 'node:path'
 import { z } from 'zod'
-import { DECISION_WHY_TAGS, fileOfRef, RELATION_RULES, toMermaid, type CanvasPatch } from '../../shared/canvas.ts'
-import { refBase } from '../../shared/mapFiles.ts'
-import { describeSource } from '../../shared/protocol.ts'
-import type { CanvasStore } from '../canvas/store.ts'
-import { codeHere, codeSourceOf, listFilesSync, missingRefs } from '../git/repo.ts'
+import { DECISION_WHY_TAGS, RELATION_RULES } from '../../shared/canvas.ts'
+import type { CanvasToolName } from '../../shared/canvasRun.ts'
 
 const change = z.enum(['keep', 'result', 'modify', 'delete', 'add'])
 const member = z.object({ text: z.string(), change: z.enum(['add', 'modify', 'delete']).optional() })
@@ -122,109 +117,8 @@ export const CANVAS_TOOLS = {
   },
 } as const
 
-export type CanvasToolName = keyof typeof CANVAS_TOOLS
+// The tools themselves (what each call does) are in shared/canvasRun.ts: the terminal mod runs them too.
+export { rebaseFiles, runCanvasTool, type Caller, type CanvasToolName } from '../../shared/canvasRun.ts'
 
-/** Where a bound map's relative part files start: the workspace, or the root of another repository outside it. */
-const filesFrom = (workspace: string, root: string) => ` Its parts' files are relative to ${refBase(workspace, root)}.`
-
-/**
- * Part files made relative to where the map's files start (`base`). The agent may write a path from its own folder or
- * from the code's repository, an absolute one inside the base, or the end of a path (a file name alone) that only one
- * file of those trees has. A path found nowhere stays as written: a planned file need not exist yet. An end that
- * several files share stays too, with a note naming them.
- */
-export function rebaseFiles(patch: CanvasPatch, base: string, roots: string[], list: (root: string) => string[] = listFilesSync): { patch: CanvasPatch; notes: string[] } {
-  const notes: string[] = []
-  if (!patch.elements?.some(e => e.files?.length)) return { patch, notes }
-  const trees = [...new Set([...roots, base])]
-  const listed = new Map<string, string[]>()
-  const filesOf = (root: string) => { let l = listed.get(root); if (!l) listed.set(root, l = list(root)); return l }
-  const fix = (ref: string) => {
-    const file = fileOfRef(ref), span = ref.slice(file.length)
-    const inBase = (abs: string) => { const rel = relative(base, abs); return rel && !rel.startsWith('..') && !isAbsolute(rel) ? rel + span : undefined }
-    const at = (abs: string) => inBase(abs) ?? abs + span
-    if (isAbsolute(file)) return inBase(file) ?? ref
-    if (existsSync(resolve(base, file))) return ref
-    for (const root of roots) if (root !== base && existsSync(resolve(root, file))) return at(resolve(root, file))
-    const end = file.replace(/^\.\//, '')
-    for (const root of trees) {
-      const hits = filesOf(root).filter(p => p === end || p.endsWith(`/${end}`))
-      if (hits.length === 1) return at(resolve(root, hits[0]))
-      if (hits.length > 1) {
-        notes.push(`files "${end}": ${hits.length} files end so in ${root} (${hits.slice(0, 3).join(', ')}${hits.length > 3 ? ', …' : ''}); give more of the path`)
-        return ref
-      }
-    }
-    return ref
-  }
-  return { patch: { ...patch, elements: patch.elements.map(e => (e.files?.length ? { ...e, files: e.files.map(fix) } : e)) }, notes }
-}
-
-/** A terminal signs its revisions (in the note, and by its id) and replies; its `cwd` is where a new map's code is. */
-export type Caller = { terminal?: { id: string; label: string; cwd?: string } }
-
-/** One canvas tool call on arguments its shape already checked; the text is what the agent reads. */
-export function runCanvasTool(store: CanvasStore, workspace: string, name: CanvasToolName, args: Record<string, unknown>, caller: Caller = {}): { text: string; isError?: boolean } {
-  const signed = (note: string) => (caller.terminal ? `터미널 · ${caller.terminal.label} · ${note}` : note)
-  try {
-    switch (name) {
-      case 'canvas_list': {
-        const maps = store.list(workspace)
-        if (!maps.length) return { text: caller.terminal ? 'No maps yet in this workspace. Create one with duet_map_create.' : 'No maps yet. Create one with canvas_create.' }
-        return { text: maps.map(m => `- ${m.name} (${m.diagram}, rev ${m.revision}): ${m.title}; ${m.elements} elements, ${m.openDecisions} open decisions, ${m.openThreads} open comment threads${m.code ? `; its code: ${describeSource(m.code.source)} in ${m.code.root}` : ''}`).join('\n') }
-      }
-      case 'canvas_read': {
-        const map = String(args.name)
-        const cur = store.get(workspace, map)
-        const threads = store.threads(workspace, map).filter(t => t.state === 'open')
-        const parts = [
-          `rev ${cur.revision}`,
-          ...(cur.code ? [`Its code (what the person reviews beside it): ${describeSource(cur.code.source)} in ${cur.code.root}.${filesFrom(workspace, cur.code.root)}`] : []),
-          '```json', JSON.stringify(cur.map, null, 1), '```',
-          '```mermaid', toMermaid(cur.map).text, '```',
-        ]
-        if (threads.length) {
-          parts.push('Open threads:')
-          for (const t of threads) parts.push(`- [${t.id}] on ${t.targetLabel}: ${t.items.map(i => `${i.who}: ${i.text}`).join(' / ')}`)
-        }
-        return { text: parts.join('\n') }
-      }
-      case 'canvas_create': {
-        const { name: map, diagram, title, context, code: asked, repo, note, ...drawing } = args as { name: string; diagram: 'class' | 'sequence'; title: string; context?: string; code?: string; repo?: string; note?: string } & CanvasPatch
-        const from = caller.terminal?.cwd || workspace
-        const here = codeHere(repo ? resolve(from, repo) : from, workspace)
-        const source = asked ? codeSourceOf(asked) : undefined
-        if (asked && !source) return { isError: true, text: `Nothing was made: code "${asked}" is not one of pr, pr:<number>, branch:<base>...<compare>, commits:<from>..<to>.` }
-        if (repo && !here) return { isError: true, text: `Nothing was made: repo "${repo}" is not a folder inside a git repository.` }
-        if (asked && !here) return { isError: true, text: 'Nothing was made: a map that reviews code needs a folder inside a git repository.' }
-        const missing = here && source ? missingRefs(here.root, source) : []
-        if (missing.length) return { isError: true, text: `Nothing was made: ${missing.join(', ')} is not a commit in ${here!.root}. Pass repo: a folder of the repository the code is in.` }
-        const code = here && source ? { ...here, source } : here
-        const roots = [from, ...(code ? [code.root] : [])]
-        const files = rebaseFiles(drawing, refBase(workspace, code?.root), roots)
-        const made = store.createDrawn(workspace, map, diagram, title, context, 'agent', signed(note || '새 지도'), code, files.patch, caller.terminal?.id)
-        const notes = [...files.notes, ...made.notes]
-        if (!made.ok) return { isError: true, text: ['Nothing was made. Fix these and call again:', ...made.errors.map(e => `- ${e}`), ...notes.map(n => `note: ${n}`)].join('\n') }
-        const bound = code ? ` Its review shows ${describeSource(code.source)} in ${code.root}.${filesFrom(workspace, code.root)}` : ''
-        return { text: [`Created ${map} (rev ${made.cur.revision}). The person sees it on the Canvas tab.${bound}`, ...made.changes.map(c => `  ${c}`), ...notes.map(n => `note: ${n}`)].join('\n') }
-      }
-      case 'canvas_update': {
-        const { name: map, note, baseRevision, ...rest } = args as { name: string; note: string; baseRevision?: number }
-        const root = store.get(workspace, map).code?.root
-        const roots = [...(caller.terminal?.cwd ? [caller.terminal.cwd] : []), ...(root ? [root] : [])]
-        const files = rebaseFiles(rest as CanvasPatch, refBase(workspace, root), roots)
-        const res = store.update(workspace, map, files.patch, 'agent', signed(note), baseRevision, caller.terminal?.id)
-        const notes = [...files.notes, ...res.notes]
-        if (!res.ok) return { isError: true, text: ['Nothing was written. Fix these and call again:', ...res.errors.map(e => `- ${e}`), ...notes.map(n => `note: ${n}`)].join('\n') }
-        return { text: [`rev ${res.revision}`, ...res.changes.map(c => `  ${c}`), ...notes.map(n => `note: ${n}`)].join('\n') }
-      }
-      case 'canvas_reply': {
-        const { name: map, threadId, text } = args as { name: string; threadId: string; text: string }
-        const t = store.addThreadItem(workspace, map, { threadId, target: '', who: 'agent', text, terminal: caller.terminal?.id })
-        return { text: `Replied on ${t.targetLabel}.` }
-      }
-    }
-  } catch (e) {
-    return { isError: true, text: (e as Error).message }
-  }
-}
+// Every tool the runner knows has a description and a shape here, and no other.
+true satisfies (keyof typeof CANVAS_TOOLS extends CanvasToolName ? CanvasToolName extends keyof typeof CANVAS_TOOLS ? true : false : false)
