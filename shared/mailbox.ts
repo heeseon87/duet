@@ -115,6 +115,21 @@ export function actionOf(d: DbDoc<Mail>, now: number, isHolding: boolean): MailA
 }
 
 /**
+ * What one look does with the inbox, oldest first. Whether this terminal holds a prompt is decided once, at the start
+ * of the look, and a prompt run or resumed in it counts as held for the mail after it: so at most one prompt goes in per
+ * look, and it is the oldest. Deciding per mail instead let a turn that ended halfway through a look run a later prompt
+ * while an earlier one was only vouched for. `released`: prompts this module let go of, not to be resumed.
+ */
+export function planInbox(docs: DbDoc<Mail>[], now: number, isHolding: boolean, released: ReadonlySet<string> = new Set()): { d: DbDoc<Mail>; action: MailAction }[] {
+  let holding = isHolding
+  return docs.map(d => {
+    const action = actionOf(d, now, holding)
+    if (action === 'run' || (action === 'resume' && !released.has(d.id))) holding = true
+    return { d, action: action === 'resume' && released.has(d.id) ? 'skip' : action }
+  })
+}
+
+/**
  * A write's idempotency key: new for each call, so the db's own resends of that call (mcpDb's retries) return its
  * first result, while another terminal's take of the same version is still refused.
  */

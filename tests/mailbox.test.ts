@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import { DbMapStore } from '../shared/dbMapStore.ts'
-import { actionOf, FAST_MS, MAIL_TTL_MS, Mailbox, VOUCH_MS, mailPath, MAX_MS, pollEvery, replyOnThread, SLOW_MS, terminalPath, writeTerminal, type Mail } from '../shared/mailbox.ts'
+import { actionOf, planInbox, FAST_MS, MAIL_TTL_MS, Mailbox, VOUCH_MS, mailPath, MAX_MS, pollEvery, replyOnThread, SLOW_MS, terminalPath, writeTerminal, type Mail } from '../shared/mailbox.ts'
 import { MemDb } from './memDb.ts'
 
 const doc = (data: Partial<Mail>, extra: { version?: number; updatedAt?: number } = {}) =>
@@ -161,5 +161,27 @@ describe('a comment sent as mail', () => {
     const again = await fileComment(store, { map: 'orders', target: '' }, 'm-1', '어때?', 'T1')
     expect(again).toEqual(first)
     expect((await store.threads('orders')).flatMap(t => t.items)).toHaveLength(1)
+  })
+})
+
+describe('one look at the inbox', () => {
+  const mail = (id: string, sentAt: number, over: Partial<Mail> = {}) => ({ id, version: 1, updatedAt: sentAt, data: { kind: 'prompt', to: 'S', text: id, state: 'queued', sentAt, ...over } as Mail })
+
+  it('runs only the oldest queued prompt, and only when the look starts free', () => {
+    const inbox = [mail('a', 1_000), mail('b', 2_000), mail('ask', 3_000, { kind: 'ask' })]
+    expect(planInbox(inbox, 10_000, false).map(p => p.action)).toEqual(['run', 'wait', 'answer'])
+    expect(planInbox(inbox, 10_000, true).map(p => p.action)).toEqual(['wait', 'wait', 'answer'])
+  })
+
+  it('runs no prompt in a look that starts holding one, so a turn ending during the look cannot let a later prompt pass', () => {
+    // The earlier prompt is only vouched for in this look; the later one must not run before it does.
+    const inbox = [mail('a', 1_000), mail('b', 50_000)]
+    expect(planInbox(inbox, 100_000, true).map(p => p.action)).toEqual(['vouch', 'vouch'])
+  })
+
+  it('counts a prompt it picks up again as held, unless it let go of it', () => {
+    const inbox = [mail('w', 1_000, { state: 'working' }), mail('b', 2_000)]
+    expect(planInbox(inbox, 10_000, false).map(p => p.action)).toEqual(['resume', 'wait'])
+    expect(planInbox(inbox, 10_000, false, new Set(['w'])).map(p => p.action)).toEqual(['skip', 'run'])
   })
 })

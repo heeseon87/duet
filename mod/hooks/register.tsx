@@ -9,7 +9,7 @@ import { runCanvasTool, type CanvasToolName } from './shared/canvasRun'
 import type { DbMapStore } from './shared/dbMapStore'
 import { gitToolEnv } from './shared/gitToolEnv'
 import { DbError, type Db, type DbDoc } from './shared/artifactDb'
-import { actionOf, BEAT_MS, fileComment, pollEvery, replyOnThread, SLOW_MS, writeTerminal, type Mail, type Mailbox } from './shared/mailbox'
+import { BEAT_MS, fileComment, planInbox, pollEvery, replyOnThread, SLOW_MS, writeTerminal, type Mail, type MailAction, type Mailbox } from './shared/mailbox'
 
 /** How long the server holds a poll open: under the 30 s one `$.http.fetch` may take. */
 const WAIT_MS = 20_000
@@ -377,7 +377,8 @@ async function pumpMail($: EngineInterface, target: ArtifactTarget) {
     }
     if (st.mail?.slug !== target.slug) st.mail = { slug: target.slug, ...(await artifactMailbox($, target.slug)) }
     const { box, poll, db } = st.mail
-    for (const d of await poll.inbox(st.session)) await handleMail($, box, d)
+    // Planned once for the look, so a turn that ends partway through it cannot let a later prompt pass an earlier one.
+    for (const { d, action } of planInbox(await poll.inbox(st.session), Date.now(), st.held !== undefined, st.released)) await handleMail($, box, d, action)
     if (!st.isMailing) {
       st.isMailing = true
       st.mapsAt = 0
@@ -403,17 +404,16 @@ async function pumpMail($: EngineInterface, target: ArtifactTarget) {
 const limited = (e: unknown) => e instanceof DbError && e.code === 'resource_exhausted'
 
 /** One mail of this terminal's inbox: let go when too old, answered when an ask, run when a prompt finds it free. */
-async function handleMail($: EngineInterface, box: Mailbox, seen: DbDoc<Mail>) {
+async function handleMail($: EngineInterface, box: Mailbox, seen: DbDoc<Mail>, action: MailAction) {
   // A comment goes on its thread at first sight, so the page shows it waiting while this terminal is busy, and keeps
   // the person's words if no one ever takes it.
   const d = seen.data.comment && !seen.data.origin ? await fileOnSight($, box, seen) : seen
   if (!d) return
-  const action = actionOf(d, Date.now(), st.held !== undefined)
   if (action === 'expire') await box.mark(d.id, { state: 'lost', reason: d.data.state === 'queued' ? '2분 동안 이 메일을 맡은 터미널이 없었어' : '곁질문에 2분 안에 답하지 못했어' })
   else if (action === 'answer') { if (await box.take(d)) void answerMail($, box, d.id, d.data.text) }
   else if (action === 'run') { if (await box.take(d)) await runMail($, box, d) }
   else if (action === 'vouch') await box.vouch(d)
-  else if (action === 'resume' && !st.released.has(d.id)) st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
+  else if (action === 'resume') st.held = { id: d.id, text: d.data.text, isWorking: d.data.state === 'working' }
 }
 
 /** The comment filed on its thread, and the mail with that thread as its origin; undefined when it is not to be handled now. */
