@@ -28,6 +28,8 @@ export type ImportReport = {
   skipped: { name: string; why: string }[]
   /** Revisions too large for one document, left out (the map's current state is its head's). */
   cutRevs: number
+  /** The database refused for its rate limit: the rest was not moved, and a rerun takes it up. */
+  stopped?: true
 }
 
 /** A batch of writes stays well under what one call carries. */
@@ -79,15 +81,17 @@ export async function importMaps(o: { fs: ImportFs; db: Db; me: string; dir: str
       if (await db.get(headPath(name))) { report.skipped.push({ name, why: '아티팩트에 이미 있어' }); continue }
       const cur = JSON.parse((await fs.read(`${o.dir}/${name}.map.json`)) ?? 'null') as MapHead | null
       if (!cur?.map) { report.skipped.push({ name, why: '지도 파일을 읽지 못했어' }); continue }
+      const revs = parseLines<CanvasRevision>(await fs.read(`${o.dir}/${name}.history.jsonl`))
+      // An older map file has no `updated` (the local server falls back to its mtime): its last revision's time stands in.
+      const updated = cur.updated ?? revs.at(-1)?.ts ?? Date.now()
       const threads = JSON.parse((await fs.read(`${o.dir}/${name}.threads.json`)) ?? '[]') as (CanvasThread & { side?: true })[]
       // Side questions kept as threads before side chats are the server's to adopt, not the map's.
       const kept = threads.filter(t => !t.side)
-      const head: HeadDoc = headOf(cur.map, cur.revision, cur.updated, cur.code, kept.filter(t => t.state === 'open').length)
+      const head: HeadDoc = headOf(cur.map, cur.revision, updated, cur.code, kept.filter(t => t.state === 'open').length)
       if (bytes(head) > DOC_MAX) { report.skipped.push({ name, why: `너무 커(${Math.round(bytes(head) / 1024)}KB)` }); continue }
 
       // Revisions and threads first, each only once: a rerun after a stop finds the ones already written.
       const haveRevs = new Set((await db.query(`maps/${name}/revs`)).map(d => d.id))
-      const revs = parseLines<CanvasRevision>(await fs.read(`${o.dir}/${name}.history.jsonl`))
       const fit = revs.filter(r => bytes(r) <= DOC_MAX)
       report.cutRevs += revs.length - fit.length
       const newRevs = fit.map(r => ({ path: revPath(name, r.revision), data: r })).filter(d => !haveRevs.has(d.path.slice(d.path.lastIndexOf('/') + 1)))
@@ -102,18 +106,24 @@ export async function importMaps(o: { fs: ImportFs; db: Db; me: string; dir: str
       report.threads += newThreads.length
       o.progress?.(`${name}: rev ${fit.length}개, 스레드 ${kept.length}개`)
     } catch (e) {
+      if (e instanceof DbError && e.code === 'resource_exhausted') { report.stopped = true; return report }
       // A head written meanwhile (another terminal importing too) is a map already there.
       const why = e instanceof DbError && e.code === 'version_mismatch' ? '아티팩트에 이미 있어' : e instanceof Error ? e.message : String(e)
       report.skipped.push({ name, why })
     }
   }
 
-  const chats = (JSON.parse((await fs.read(o.sidesFile)) ?? '{}') as { chats?: SideChat[] }).chats ?? []
-  if (chats.length) {
-    const have = new Set((await db.query(sidesPath(o.me))).map(d => d.id))
-    const fresh = chats.filter(c => !have.has(c.id) && bytes(c) <= DOC_MAX).map(c => ({ path: `${sidesPath(o.me)}/${c.id}`, data: c }))
-    await writeNew(db, fresh, o.pause)
-    report.chats = fresh.length
+  try {
+    const chats = (JSON.parse((await fs.read(o.sidesFile)) ?? '{}') as { chats?: SideChat[] }).chats ?? []
+    if (chats.length) {
+      const have = new Set((await db.query(sidesPath(o.me))).map(d => d.id))
+      const fresh = chats.filter(c => !have.has(c.id) && bytes(c) <= DOC_MAX).map(c => ({ path: `${sidesPath(o.me)}/${c.id}`, data: c }))
+      await writeNew(db, fresh, o.pause)
+      report.chats = fresh.length
+    }
+  } catch (e) {
+    if (e instanceof DbError && e.code === 'resource_exhausted') report.stopped = true
+    else report.skipped.push({ name: '사이드 채팅', why: e instanceof Error ? e.message : String(e) })
   }
   return report
 }
@@ -125,6 +135,7 @@ export function importText(r: ImportReport, dir: string): string {
     ...(r.chats ? [`사이드 채팅 ${r.chats}개도 옮겼어.`] : []),
     ...(r.cutRevs ? [`문서 하나에 넘치는 rev ${r.cutRevs}개는 뺐어. 지도의 지금 모습은 그대로야.`] : []),
     ...r.skipped.map(s => `- ${s.name}: ${s.why}`),
+    ...(r.stopped ? ['db가 요청이 많다고 거절해서 멈췄어. 잠시 뒤 /duet import를 다시 하면 이어서 옮겨.'] : []),
     `원본(${dir})은 그대로 뒀어.`,
   ]
   return lines.join('\n')

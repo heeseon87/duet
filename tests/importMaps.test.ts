@@ -5,6 +5,7 @@ import { sidesPath } from '../shared/mailbox.ts'
 import { slugOf } from '../server/util.ts'
 import { emptyMap, applyPatch } from '../shared/canvas.ts'
 import { MemDb } from './memDb.ts'
+import { DbError } from '../shared/artifactDb.ts'
 
 const DIR = '/home/.duet/canvas/shop-1234567890'
 
@@ -56,6 +57,31 @@ describe('/duet import', () => {
     expect(again.revs).toBe(0)
     expect(again.skipped).toEqual([{ name: 'empty', why: '아티팩트에 이미 있어' }])
     expect((await new DbMapStore(db, async () => {}).get('orders')).revision).toBe(2)
+  })
+
+  it('dates a map file without `updated` by its last revision, and reports a broken side file', async () => {
+    const db = new MemDb()
+    const f = files()
+    const cur = JSON.parse(f[`${DIR}/orders.map.json`]!)
+    delete cur.updated
+    f[`${DIR}/orders.map.json`] = JSON.stringify(cur)
+    f['/home/.duet/side/shop.json'] = '{ not json'
+    const r = await importMaps({ fs: fsOf(f), db, me: db.me, dir: DIR, sidesFile: '/home/.duet/side/shop.json', pause: async () => {} })
+    expect(r.maps).toEqual(['empty', 'orders'])
+    expect((await new DbMapStore(db, async () => {}).list()).find(m => m.name === 'orders')?.updated).toBe(20)
+    expect(r.skipped.map(s => s.name)).toEqual(['사이드 채팅'])
+  })
+
+  it('stops at the rate limit, and a rerun moves the rest', async () => {
+    const db = new MemDb()
+    const write = db.write.bind(db)
+    let calls = 0
+    db.write = async ops => { if (++calls === 3) throw new DbError('resource_exhausted', 'slow down'); return write(ops) }
+    const r = await importMaps({ fs: fsOf(files()), db, me: db.me, dir: DIR, sidesFile: '/none', pause: async () => {} })
+    expect(r.stopped).toBe(true)
+    expect(importText(r, DIR)).toContain('다시 하면 이어서')
+    const again = await importMaps({ fs: fsOf(files()), db, me: db.me, dir: DIR, sidesFile: '/none', pause: async () => {} })
+    expect([...r.maps, ...again.maps].sort()).toEqual(['empty', 'orders'])
   })
 
   it('leaves out a revision too large for one document', async () => {
