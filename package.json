@@ -6,6 +6,7 @@
     "build": "vite build",
     "typecheck": "tsc -p . && node scripts/typecheck-mod.mjs",
     "mod:tools": "tsx scripts/mod-tools.ts",
+    "mod:shared": "tsx scripts/mod-shared.ts",
     "test": "vitest run",
     "e2e": "node e2e/smoke.mjs"
   },

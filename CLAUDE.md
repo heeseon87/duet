@@ -12,11 +12,13 @@ npm test                                   # vitest 전체
 npx vitest run tests/mod.test.ts -t "<이름>" # 파일 하나, 케이스 하나
 npm run build                              # web → dist/web
 npm run mod:tools                          # canvasTools.ts → mod/hooks/tools.ts 다시 쓰기
+npm run mod:shared                         # shared/의 지도 모델·저장소 → mod/hooks/shared/ 사본 다시 쓰기
 DUET_HOME=/tmp/duet-dev npx tsx watch server/main.ts --port 7981   # 개발 서버
 ```
 
 - 서버는 `dist/web`만 서빙한다. Vite 개발 서버나 HMR은 없으므로, `web/`이나 `shared/`를 고치면 `npm run build` 뒤에 탭을 새로 고친다.
 - `npm run typecheck`의 mod 쪽은 `mod/.claude-plugin/types/`를 읽는다. 이 폴더는 git에 없고, `claude --plugin-dir mod`를 한 번 띄웠다가 나가면 Claude Code가 쓴다.
+- `shared/`의 `canvas`·`protocol`·`side`·`mapStore`·`artifactDb`·`dbMapStore`를 고치면 `npm run mod:shared`를 돌린다. mod는 `mod/` 폴더만 배포되므로 사본을 들고 다닌다.
 - `server/agent/canvasTools.ts`를 고치면 `npm run mod:tools`를 돌린다. 안 돌리면 `tests/mod.test.ts`가 어긋남을 잡고 실패한다.
 - 개발은 7981 포트와 별도 `DUET_HOME`에서 한다. 토큰은 `$DUET_HOME/token`에 있다. 기본 포트 7979의 서버는 사용자의 실제 대화를 돌리고 있을 수 있으므로 `duet --stop`이나 프로세스 종료로 멈추지 않는다. 다만 `duet` 실행기(`~/.local/bin/duet` → `bin/duet.mjs`)는 이 체크아웃에서 돌기 때문에 두 서버는 `dist/web`과 코드 해시를 공유한다. 그래서 `npm run build`는 7979의 열린 탭에도 바로 반영되고, `server/`·`shared/`를 고치면 그 탭에도 재시작이 필요하다는 칩이 뜬다.
 - e2e는 테스트 러너가 아니라 떠 있는 서버를 상대로 도는 `node e2e/<이름>.mjs` 스크립트다. 필요한 환경 변수와 준비물은 각 파일 머리 주석에 있다. 터미널은 `e2e/browser.mjs`의 `fakeTerminal`이 대신한다. `mod.mjs`만 Agent SDK로 mod를 붙인 실제 Haiku 세션을 돌린다(`DUET_MODEL`로 바꾼다. SDK는 이 때문에 개발 의존성으로 남아 있다). `smoke.mjs`는 `e2e/make-demo.sh <경로>`로 만든 데모 저장소가 필요하다.

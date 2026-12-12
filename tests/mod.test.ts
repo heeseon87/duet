@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
 import { argsOf, duetHomeOf, followsSpawn, heardPin, heldEnds, heldPrune, heldQuiet, heldSpawned, heldStarts, labelOf, LINE_MAX, lineOf, linkOf, matchMap, newMapOf, noRepo, pinNote, QUIET_MS, reportFrom, runDuet, saidOf, shownMap, statusText, unreachable, waitingOf, type Held, type MapSummary } from '../mod/hooks/duet.ts'
+import { MOD_SHARED, modShared } from '../scripts/mod-shared.ts'
 import { modTools, modToolSpecs } from '../scripts/mod-tools.ts'
 
 const sent: Held = { id: 'msg1', text: '트랜잭션 경계를 여기로 옮기면 어때?', isWorking: false }
@@ -215,6 +216,10 @@ describe('the terminal mod', () => {
 
   it('has the tools of Duet\'s own conversations, up to date', () => {
     expect(readFileSync(new URL('../mod/hooks/tools.ts', import.meta.url), 'utf8')).toBe(modTools())
+  })
+
+  it('carries up-to-date copies of the shared modules it needs', () => {
+    for (const name of MOD_SHARED) expect(readFileSync(new URL(`../mod/hooks/shared/${name}.ts`, import.meta.url), 'utf8'), name).toBe(modShared(name))
   })
 
   it('carries the drawing guide on the create tool, which sits in every prompt', async () => {

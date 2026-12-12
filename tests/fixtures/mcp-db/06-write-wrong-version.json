@@ -1,0 +1,9 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "{\"error\":{\"code\":\"version_mismatch\",\"index\":1,\"message\":\"the document has changed since the version this write was pinned to — nothing was written\",\"status\":409,\"version\":1}}"
+  }
+ ],
+ "isError": true
+}

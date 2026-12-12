@@ -1,0 +1,188 @@
+// A workspace's maps in an artifact's database. Each change writes the map's head and its new revision in one
+// all-or-none write that names the head's version, so two writers at the same revision cannot both win: the
+// loser reads the head again, applies its patch to what is there now, and writes again.
+//
+//   maps/{name}                  head: the current map, its revision and what the map list shows
+//   maps/{name}/revs/r000012     one revision, written once and never changed
+//   maps/{name}/threads/{id}     one comment thread
+import {
+  applyPatch, describeDiff, diffMaps, emptyMap, labelOf, normalizeDecisions, reorderedGroups,
+  type CanvasMap, type CanvasPatch, type CanvasRevision,
+} from './canvas.ts'
+import type { CanvasSummary, CanvasThread, MapCode } from './protocol.ts'
+import { DbError, type Db, type DbDoc, type DbOp } from './artifactDb.ts'
+import { checkName, MapStoreError, type Created, type MapHead, type MapStore, type NewMap, type ThreadItemInput, type Updated } from './mapStore.ts'
+
+/** The head of a map: its current state and the counts the map list shows, kept beside it so a list is one query. */
+export type HeadDoc = {
+  revision: number
+  map: CanvasMap
+  updated: number
+  code?: MapCode
+  title: string
+  diagram: 'class' | 'sequence'
+  elements: number
+  decisions: number
+  openDecisions: number
+  openThreads: number
+}
+
+/** A document may hold 256 KiB; the rest is room for the database's own framing. */
+export const DOC_MAX = 250 * 1024
+/** Tries for one change while other writers keep winning. */
+const ATTEMPTS = 6
+/** Before another try: a random wait that grows, so two writers on the same beat stop meeting each time. */
+const backoff = (attempt: number) => Math.random() * 300 * 2 ** (attempt - 1)
+
+export const headPath = (name: string) => `maps/${name}`
+export const revPath = (name: string, revision: number) => `maps/${name}/revs/r${String(revision).padStart(6, '0')}`
+export const threadPath = (name: string, id: string) => `maps/${name}/threads/${id}`
+
+export function newId(prefix = ''): string {
+  return prefix + Date.now().toString(36) + Math.random().toString(16).slice(2, 10).padEnd(8, '0')
+}
+
+function bytes(s: string): number {
+  let n = 0
+  for (let i = 0; i < s.length; i++) {
+    const c = s.charCodeAt(i)
+    n += c < 0x80 ? 1 : c < 0x800 ? 2 : c >= 0xd800 && c < 0xdc00 ? (i++, 4) : 3
+  }
+  return n
+}
+
+function fits(name: string, data: object): void {
+  const n = bytes(JSON.stringify(data))
+  if (n > DOC_MAX) throw new MapStoreError('too_large', `${name} 지도가 너무 커서(${Math.round(n / 1024)}KB) 저장하지 못했어. 아티팩트 db의 문서 하나는 ${DOC_MAX / 1024}KB까지야.`)
+}
+
+export function headOf(map: CanvasMap, revision: number, updated: number, code: MapCode | undefined, openThreads: number): HeadDoc {
+  const decisions = normalizeDecisions(map).decisions ?? []
+  return {
+    revision, map, updated, ...(code ? { code } : {}),
+    title: map.title,
+    diagram: map.diagram,
+    elements: map.elements.filter(e => e.kind !== 'group').length + (map.messages?.length ?? 0),
+    decisions: decisions.length,
+    openDecisions: decisions.filter(d => !d.chosen).length,
+    openThreads,
+  }
+}
+
+const mismatch = (e: unknown): e is DbError => e instanceof DbError && e.code === 'version_mismatch'
+
+export class DbMapStore implements MapStore {
+  /** `wait` is the runtime's timer: the mod's has no setTimeout of its own. */
+  constructor(private db: Db, private wait: (ms: number) => Promise<void>, private now: () => number = Date.now) {}
+
+  private async head(name: string): Promise<DbDoc<HeadDoc>> {
+    checkName(name)
+    const doc = await this.db.get<HeadDoc>(headPath(name))
+    if (!doc) throw new MapStoreError('not_found', `${name} 지도가 없어`)
+    return doc
+  }
+
+  /** Writes ops as one change; `key` is the same for a resend of the same ops and new for each attempt. */
+  private async write(ops: DbOp[], key: string): Promise<void> {
+    for (const o of ops) if (o.data) fits(o.path.split('/')[1] ?? o.path, o.data)
+    await this.db.write(ops, key)
+  }
+
+  async list(): Promise<CanvasSummary[]> {
+    const docs = await this.db.query<HeadDoc>('maps')
+    return docs.map(({ id, data: h }) => ({
+      name: id, title: h.title, diagram: h.diagram, revision: h.revision, updated: h.updated,
+      elements: h.elements, decisions: h.decisions, openDecisions: h.openDecisions, openThreads: h.openThreads,
+      ...(h.code ? { code: h.code } : {}),
+    })).sort((a, b) => b.updated - a.updated)
+  }
+
+  async get(name: string): Promise<MapHead> {
+    const { data: h } = await this.head(name)
+    return { revision: h.revision, map: normalizeDecisions(h.map), updated: h.updated, ...(h.code ? { code: h.code } : {}) }
+  }
+
+  async threads(name: string): Promise<CanvasThread[]> {
+    checkName(name)
+    const docs = await this.db.query<CanvasThread>(`maps/${name}/threads`)
+    return docs.map(d => d.data).sort((a, b) => a.created - b.created)
+  }
+
+  async createDrawn(name: string, made: NewMap): Promise<Created> {
+    checkName(name)
+    const empty = emptyMap(made.diagram, made.title)
+    if (made.context) empty.context = made.context
+    const res = applyPatch(empty, made.patch ?? {}, made.by)
+    if (res.errors.length) return { ok: false, errors: res.errors, notes: res.notes }
+    const changes = describeDiff(diffMaps(empty, res.map), res.map)
+    const ts = this.now()
+    const head = headOf(res.map, 1, ts, made.code, 0)
+    const rev: CanvasRevision = { revision: 1, map: res.map, by: made.by, note: made.note ?? '새 지도', ...(made.terminal ? { terminal: made.terminal } : {}), ts }
+    try {
+      // Neither document names a version, so the write fails as a whole when the map is already there.
+      await this.write([{ op: 'set', path: headPath(name), data: head }, { op: 'set', path: revPath(name, 1), data: rev }], newId('create-'))
+    } catch (e) {
+      if (mismatch(e)) throw new MapStoreError('exists', `${name} 지도가 이미 있어`)
+      throw e
+    }
+    return { ok: true, cur: { revision: 1, map: res.map, updated: ts, ...(made.code ? { code: made.code } : {}) }, changes, notes: res.notes }
+  }
+
+  async update(name: string, patch: CanvasPatch, by: 'agent' | 'person', note?: string, baseRevision?: number, terminal?: string): Promise<Updated> {
+    const op = newId('update-')
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      if (attempt) await this.wait(backoff(attempt))
+      const { data: h, version } = await this.head(name)
+      const notes: string[] = []
+      if (baseRevision !== undefined && baseRevision !== h.revision) notes.push(`rev ${baseRevision} 기준이었지만 최신 rev ${h.revision}에 적용했어.`)
+      const cur = normalizeDecisions(h.map)
+      const res = applyPatch(cur, patch, by)
+      notes.push(...res.notes)
+      if (res.errors.length) return { ok: false, errors: res.errors, notes, revision: h.revision }
+      const changes = [
+        ...describeDiff(diffMaps(cur, res.map), res.map),
+        ...reorderedGroups(cur, res.map).map(g => `${g ? labelOf(res.map, g) : '맨 위'} 안의 배치 순서`),
+      ]
+      if (!changes.length) return { ok: true, revision: h.revision, changes, notes: [...notes, '바뀐 것이 없어서 새 rev를 만들지 않았어'] }
+      const revision = h.revision + 1
+      const ts = this.now()
+      const rev: CanvasRevision = { revision, map: res.map, by, note, ...(terminal ? { terminal } : {}), ts }
+      try {
+        await this.write([
+          { op: 'set', path: headPath(name), ifVersion: version, data: headOf(res.map, revision, ts, h.code, h.openThreads) },
+          { op: 'set', path: revPath(name, revision), data: rev },
+        ], `${op}-${attempt}`)
+        return { ok: true, revision, changes, notes }
+      } catch (e) {
+        if (!mismatch(e)) throw e
+      }
+    }
+    throw new MapStoreError('conflict', `${name} 지도가 다른 곳에서 계속 바뀌어서 쓰지 못했어. 다시 시도해 줘.`)
+  }
+
+  async addThreadItem(name: string, item: ThreadItemInput): Promise<CanvasThread> {
+    const op = newId('thread-')
+    const itemId = newId('i')
+    for (let attempt = 0; attempt < ATTEMPTS; attempt++) {
+      if (attempt) await this.wait(backoff(attempt))
+      const { data: h, version } = await this.head(name)
+      const old = item.threadId ? await this.db.get<CanvasThread>(threadPath(name, item.threadId)) : null
+      const ts = this.now()
+      const thread: CanvasThread = old
+        ? { ...old.data, items: [...old.data.items] }
+        : { id: newId('t'), target: item.target, targetLabel: labelOf(h.map, item.target), revision: h.revision, state: 'open', items: [], created: ts }
+      const opened = !old || old.data.state !== 'open'
+      thread.items.push({ id: itemId, who: item.who, text: item.text, ts, ...(item.terminal ? { terminal: item.terminal } : {}), ...(item.messageId ? { messageId: item.messageId } : {}) })
+      thread.state = 'open'
+      const ops: DbOp[] = [{ op: 'set', path: threadPath(name, thread.id), ...(old ? { ifVersion: old.version } : {}), data: thread }]
+      if (opened) ops.push({ op: 'set', path: headPath(name), ifVersion: version, data: { ...h, openThreads: h.openThreads + 1 } })
+      try {
+        await this.write(ops, `${op}-${attempt}`)
+        return thread
+      } catch (e) {
+        if (!mismatch(e)) throw e
+      }
+    }
+    throw new MapStoreError('conflict', `${name} 지도의 코멘트가 다른 곳에서 계속 바뀌어서 쓰지 못했어. 다시 시도해 줘.`)
+  }
+}

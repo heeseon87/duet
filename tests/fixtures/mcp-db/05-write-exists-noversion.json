@@ -1,0 +1,9 @@
+{
+ "content": [
+  {
+   "type": "text",
+   "text": "{\"error\":{\"code\":\"version_mismatch\",\"message\":\"this document already exists and the write carried no ifVersion — nothing was written; read the document, base the change on what it holds now, and resend with ifVersion set to the version you read\",\"required\":true,\"status\":409,\"version\":1}}"
+  }
+ ],
+ "isError": true
+}
